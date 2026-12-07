@@ -104,6 +104,8 @@ PI_DIR="$BASE_DIR/pi"
 LITTLECODER_DIR="$BASE_DIR/little-coder"
 MYKYAGENT_DIR="${MYKYAGENT_DIR:-$BASE_DIR/mykyagent}"
 MYKYAGENT_REPO="https://github.com/MYKY-open/mykyagent.git"
+FREEHAND_REPO="https://github.com/microsoft/FreeHand"
+FREEHAND_KEY_ENV="FREEHAND_API_KEY"   # name only; the value stays in $API_KEY
 OPENCODE_DIR="$BASE_DIR/opencode"
 CODEHAMR_DIR="$BASE_DIR/codehamr"
 
@@ -499,6 +501,7 @@ ${c_bold}${c_cyan}Standalone UIs & Agents:${c_reset}
   ${c_green}-ch, --run-codehamr${c_reset}       Launch Codehamr editor
   ${c_green}-r,  --run-silly${c_reset}          Launch SillyTavern interface
   ${c_green}-dh, --run-deepseek${c_reset} [IP]  Launch deepseek-harness (optionally connect to IP)
+  ${c_green}-fh, --run-freehand${c_reset} [IP]  Launch Freehand harness (optionally connect to IP)
   ${c_green}-o,  --run-ooba${c_reset}           Launch text-generation-webui
   ${c_green}-O,  --run-odys${c_reset}           Launch Odysseus standalone
 
@@ -777,6 +780,8 @@ upgrade_llm_core() {
     [ -d "$PI_DIR" ] && install_pi
     [ -d "$LITTLECODER_DIR" ] && (cd "$LITTLECODER_DIR" && git pull --rebase --autostash)
     [ -d "$MYKYAGENT_DIR" ] && (cd "$MYKYAGENT_DIR" && git pull --rebase --autostash)
+    # Freehand upgrades itself with whichever tool installed it (uv tool / desktop app)
+    command -v freehand &> /dev/null && freehand update
 }
 
 upgrade_all() {
@@ -1424,6 +1429,105 @@ run_deepseek_standalone() {
 launch_deepseek() {
     start_llama_server "$DEFAULT_PORT"
     run_deepseek_standalone "localhost"
+    kill "$llama_pid" 2>/dev/null
+}
+
+install_freehand() {
+    if ! command -v uv &> /dev/null; then
+        echo "[Freehand] Error: uv is required (Freehand is a Python tool)."
+        echo "Install it with: curl -LsSf https://astral.sh/uv/install.sh | sh"
+        return 1
+    fi
+    echo "[Freehand] Installing via uv tool (Python 3.12, MIT, microsoft/FreeHand)..."
+    uv tool install -q --python 3.12 "git+$FREEHAND_REPO" || return 1
+    export PATH="$HOME/.local/bin:$PATH"
+    command -v freehand &> /dev/null
+}
+
+# Freehand keeps its default endpoint in ~/.freehand/config.json. Merge instead of
+# overwrite: credentials, gateway, MCP servers and theme live in that same object,
+# and Freehand refuses to start on invalid JSON (so leave such a file alone and
+# rely on the CLI flags, which override config anyway).
+write_freehand_config() {
+    local cfg="$HOME/.freehand/config.json"
+    mkdir -p "$HOME/.freehand"
+    FH_CFG_MODEL="$1" FH_CFG_BASE="$2" FH_CFG_KEY_ENV="$3" python3 - "$cfg" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+try:
+    with open(path) as f:
+        cfg = json.load(f)
+except FileNotFoundError:
+    cfg = {}
+except (OSError, ValueError):
+    sys.exit(3)
+if not isinstance(cfg, dict):
+    sys.exit(3)
+cfg.update({
+    "provider": "openai-chat",
+    "model": os.environ["FH_CFG_MODEL"],
+    "api_base": os.environ["FH_CFG_BASE"],
+    "api_key_env": os.environ["FH_CFG_KEY_ENV"],
+    "auth": "api_key",   # a local llama-server has no ChatGPT sign-in path
+})
+with open(path, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+PY
+}
+
+run_freehand_standalone() {
+    local remote_host="$1"
+    local base_url
+    if [ -n "$remote_host" ]; then
+        if [[ "$remote_host" == *:* ]]; then
+            base_url="http://$remote_host/v1"
+        else
+            base_url="http://$remote_host:$DEFAULT_PORT/v1"
+        fi
+        echo "[Freehand] Connecting to remote server at $base_url"
+    else
+        base_url="http://localhost:$DEFAULT_PORT/v1"
+    fi
+
+    command -v freehand &> /dev/null || install_freehand || return 1
+
+    # Freehand needs a model id. llama-server ignores the name, but /v1/models has the
+    # real one, so a remote server or a half-known alias still gets a usable id.
+    local model_id="$selected_alias"
+    if [ -z "$model_id" ] || [ -n "$remote_host" ]; then
+        local served
+        served=$(curl -sf --max-time 2 "$base_url/models" 2>/dev/null |
+                 grep -o '"id"[[:space:]]*:[[:space:]]*"[^"]*"' |
+                 sed 's/.*"\([^"]*\)"$/\1/' | head -n 5)
+        if [ -n "$served" ]; then
+            if [ -n "$model_id" ] && echo "$served" | grep -Fxq "$model_id"; then
+                :   # alias matches what the server really serves
+            else
+                model_id=$(echo "$served" | head -n 1)
+            fi
+        fi
+    fi
+    [ -n "$model_id" ] || model_id="llama-local"
+
+    if ! write_freehand_config "$model_id" "$base_url" "$FREEHAND_KEY_ENV"; then
+        echo "[Freehand] Warning: could not update $HOME/.freehand/config.json (invalid JSON, no python3, or no write access) - left untouched."
+        echo "[Freehand] Continuing with CLI flags only."
+    fi
+
+    export "$FREEHAND_KEY_ENV=$API_KEY"
+    echo "[Freehand] Model: $model_id"
+    echo "[Freehand] Context is model-managed (no auto-compaction); keep ctx generous or it will fill up."
+    freehand --provider openai-chat \
+             --api-base "$base_url" \
+             --api-key-env "$FREEHAND_KEY_ENV" \
+             --model "$model_id" \
+             "${EXTRA_ARGS[@]}"
+}
+
+launch_freehand() {
+    start_llama_server "$DEFAULT_PORT"
+    run_freehand_standalone
     kill "$llama_pid" 2>/dev/null
 }
 
@@ -2283,7 +2387,7 @@ run_model() {
     SERVER_ARGS="$SERVER_ARGS -lcd $model_cache"
 
 
-    local mode_menu="1) CLI\n2) Server\n3) Public\n4) Silly\n5) OpenCode\n6) Odysseus\n7) Codehamr\n8) Hermes\n9) Pi\n10) Little-coder\n11) Deepseek-harness\n12) MykyAgent"
+    local mode_menu="1) CLI\n2) Server\n3) Public\n4) Silly\n5) OpenCode\n6) Odysseus\n7) Codehamr\n8) Hermes\n9) Pi\n10) Little-coder\n11) Deepseek-harness\n12) MykyAgent\n13) Freehand"
     local mode=$(echo -e "$mode_menu" | fzf_with_usage modes --prompt="Mode > " | awk '{print $1}' | tr -d ')')
     [ -z "$mode" ] && return
     
@@ -2310,6 +2414,7 @@ run_model() {
         10) launch_littlecoder ;;
         11) launch_deepseek ;;
         12) launch_mykyagent ;;
+        13) launch_freehand ;;
         *) ;;
     esac
 }
@@ -2331,6 +2436,7 @@ case "$1" in
     -d|--delete)      EXTRA_ARGS=("${@:2}"); delete_model ;;
     -r|--run-silly)   EXTRA_ARGS=("${@:2}"); run_sillytavern_standalone ;;
     -dh|--run-deepseek) EXTRA_ARGS=("${@:3}"); run_deepseek_standalone "$2" ;;
+    -fh|--run-freehand) EXTRA_ARGS=("${@:3}"); run_freehand_standalone "$2" ;;
     -oc|--run-opencode) EXTRA_ARGS=("${@:2}"); run_opencode_standalone ;;
     -ch|--run-codehamr) EXTRA_ARGS=("${@:2}"); run_codehamr_standalone ;;
     -he|--run-hermes) EXTRA_ARGS=("${@:3}"); run_hermes_standalone "$2" ;;

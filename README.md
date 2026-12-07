@@ -8,6 +8,7 @@ A terminal management script and orchestrator for `llama.cpp` and local AI inter
   - **CLI**: Interactive terminal (`llama-cli`)
   - **Server**: Local or public (`0.0.0.0`) `llama-server` with API keys (default port **9931**, same as upstream; override with `LLM_PORT=1234 llm`)
   - **MykyAgent**: Lightweight coding agent with subagent web distillation & guardrails
+  - **Freehand**: Microsoft Research harness (MIT) — one `bash` tool, model-managed context, no auto-compaction
   - **Pi**: Coding agent with local models
   - **Hermes**: Autonomous reasoning agent
   - **OpenCode** / **Codehamr**: Terminal and GUI code assistants
@@ -59,6 +60,8 @@ Select a model with `fzf`, auto-calculate VRAM offload, and select your target f
 ```bash
 llm -ma             # Launch MykyAgent (connects to local or remote server)
 llm -ma 192.168.1.50 # Connect MykyAgent to remote llama-server
+llm -fh             # Launch Freehand (uv tool install, openai-chat -> local llama-server)
+llm -fh 192.168.1.50 # Connect Freehand to remote llama-server
 llm -pi             # Launch Pi coding agent
 llm -he             # Launch Hermes agent
 llm -u              # Upgrade llama.cpp, engines, and installed frontends
