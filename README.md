@@ -39,6 +39,50 @@ in `llm_models.txt` field 3 (per model), `IK_TUNING`, or on the CLI:
 - **ikllamacpp**: `--fit --fit-margin <MiB>` (per-tensor placement), `-ncmoe N` (first N layers' MoE experts stay on CPU), `-dexp` (defer expert mmap), `-nkvo` (KV in RAM), `-ot name=buf`, `-gfm layer,margin`.
 - **Cache**: `--swa-compress` is in the ik default tuning (sliding-window layers get KV at window size, not `n_ctx`).
 
+**Multimodal projector**: the `--mmproj` GGUF is a separate model with its own placement, so
+`-ot` never matches it — the switch is `--no-mmproj-offload` / `-mmdev`. The script appends
+`--no-mmproj-offload` to every launch that has a projector (server and CLI), keeping those
+weights in host RAM: on this box the vision tower is ~700 MiB of VRAM that the MoE cache or
+KV can use, at the price of one PCIe read per image (~0.26 s at 2.7 GiB/s). Toggle with
+`llm -s` → `20) Memory / RAM` → `5) Projector in RAM`, or `RAM_MMPROJ_CPU="0"` in
+`llm_settings.conf`; an explicit `--mmproj-offload`/`-mmdev` in field 3 always wins.
+`llm --tune` uses the same placement, since a projector left on the GPU eats the cache's room.
+
+### MoE cache tuning (`llm --tune`)
+
+`--moe-cache-mib` / `--moe-cache-cpu-share` are machine + model specific, so the script
+wraps upstream's `scripts/moe-cache-tune.py` instead of shipping numbers:
+
+```bash
+llm --tune                 # fzf model list, then benchmark
+llm --tune Sage            # unique alias/substring, skips fzf
+llm --tune Sage --dry-run  # print the llama-server + tuner command, run nothing
+llm --tune Sage --max-mib 4096   # cap the cache size the tuner explores
+```
+
+It builds the same `llama-server` command `run_model` would use (defaults + RAM knobs +
+the model's field 3, minus any existing `--moe-cache-*` value), adds `-cmoe` when the
+entry has no `-ncmoe`/`-ot`, and runs the tuner: 2 cache sizes × 3 cpu shares, a time
+model fitted from `predicted_ms`, then a predicted table for the cache sizes that fit on
+the device. Runs are cached in `cache/moe-tune/<alias>/` and reused when the command is
+unchanged, so a re-run only redoes what is missing.
+
+Afterwards it prints the measured `--moe-cache-mib N --moe-cache-cpu-share S` and offers
+to write it into that model's line in `llm_models.txt` (stale `--moe-cache-*` values are
+replaced, `-cmoe` is added if it was missing, every other field/line is untouched).
+Mainline only: `ikllamacpp` has no MoE cache. Tuner path override: `MOE_TUNE_SCRIPT`.
+
+**Replay phase.** The tuner does not only benchmark: it re-simulates the C++ MoE cache in
+pure Python (`replay()`) once per candidate, 4 cache sizes × 6 cpu shares = 24 full passes
+over the recorded routing trace, which is 2–3 min of **one** core for a 2k-token
+calibration (it shows up as python at 100 % right after the last server run, or
+immediately on a re-run with cached runs). Those passes are independent, so `--tune` runs
+the tuner unmodified but wraps `replay()`: all shares of one cache size are simulated in
+a `fork` pool and memoised (`≈30 s` instead of `2m43` on this 6-core box, same table, same
+recommendation, ~1 GB peak across workers). No patch, no copy of the tuner: the wrap is
+keyed on `inspect.signature(replay)` and passes every call straight through if upstream
+changes the argument names, and `LLM_TUNE_JOBS=1` (or a non-fork platform) disables it.
+
 Build options (CUDA/Vulkan/SYCL, static vs shared, etc.) are not hardcoded: `llm -C` opens ccmake on the build dir, then rebuild with `llm -c` (or wipe first with `llm -Re`).
 
 Compiler: **clang when installed**, gcc as fallback (`LLM_CC`/`LLM_CXX` override both).

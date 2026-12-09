@@ -215,6 +215,13 @@ RAM_DEF_CACHE_MIB=8192
 RAM_DEF_CTXCP=32
 RAM_DEF_IDLE_SEC=600
 
+# The multimodal projector (--mmproj) is its own GGUF with its own device placement:
+# -ot never matches it, --no-mmproj-offload / -mmdev is the switch. Keeping it in host
+# RAM costs the image encoder a PCIe read per image (~0.7 GiB at this box's 2.7 GiB/s =
+# ~0.26 s) and frees that VRAM for the MoE cache / KV, which every token pays for.
+# 1 = projector stays in RAM (default), 0 = offload it to the GPU.
+RAM_DEF_MMPROJ_CPU=1
+
 SETTINGS_FILE="$CONFIG_DIR/llm_settings.conf"
 if [ -f "$SETTINGS_FILE" ]; then
     source "$SETTINGS_FILE"
@@ -265,6 +272,7 @@ RAM_NO_REPACK="$RAM_DEF_NO_REPACK"
 RAM_CACHE_MIB="$RAM_DEF_CACHE_MIB"
 RAM_CTXCP="$RAM_DEF_CTXCP"
 RAM_IDLE_SEC="$RAM_DEF_IDLE_SEC"
+RAM_MMPROJ_CPU="$RAM_DEF_MMPROJ_CPU"
 EOF
 fi
 
@@ -274,6 +282,8 @@ fi
 : "${RAM_CACHE_MIB:=$RAM_DEF_CACHE_MIB}"
 : "${RAM_CTXCP:=$RAM_DEF_CTXCP}"
 : "${RAM_IDLE_SEC:=$RAM_DEF_IDLE_SEC}"
+: "${RAM_MMPROJ_CPU:=$RAM_DEF_MMPROJ_CPU}"
+case "$RAM_MMPROJ_CPU" in 0|1) ;; *) RAM_MMPROJ_CPU=$RAM_DEF_MMPROJ_CPU ;; esac
 case "$RAM_NO_REPACK" in 0|1) ;; *) RAM_NO_REPACK=$RAM_DEF_NO_REPACK ;; esac
 [[ "$RAM_CACHE_MIB" =~ ^-?[0-9]+$ ]] || RAM_CACHE_MIB=$RAM_DEF_CACHE_MIB
 [[ "$RAM_CTXCP" =~ ^[0-9]+$ ]] || RAM_CTXCP=$RAM_DEF_CTXCP
@@ -361,6 +371,22 @@ build_ram_args() {
         [ "$RAM_CTXCP" != "$RAM_DEF_CTXCP" ] && PROFILE_SERVER_ARGS+="--ctx-checkpoints $RAM_CTXCP "
         PROFILE_SERVER_ARGS+="--sleep-idle-seconds $RAM_IDLE_SEC "
     fi
+}
+
+# Keep the multimodal projector in host RAM unless this launch already decided.
+# -ot cannot reach it: mtmd loads the projector GGUF with its own params, so the switch
+# is --no-mmproj-offload / -mmdev. Prints the flag to append, or nothing.
+mmproj_cpu_flag() {
+    local a=" $1 "
+    [ "$RAM_MMPROJ_CPU" = "1" ] || return 0
+    case "$a" in
+        *" --mmproj "*|*" --mmproj="*|*" -mm "*|*" --mmproj-url "*|*" -mmu "*|*" --mmproj-auto "*) ;;
+        *) return 0 ;;
+    esac
+    # no projector at all, or the user already chose a placement (-mmdev, --mmproj-offload)
+    case "$a" in *" --no-mmproj "*|*" --no-mmproj-auto "*) return 0 ;; esac
+    case "$a" in *" --mmproj-offload "*|*" -mmdev "*|*" --mmproj-device "*) return 0 ;; esac
+    printf '%s' "--no-mmproj-offload"
 }
 
 # ANSI colors for engine/patch messages (print_help has its own locals)
@@ -510,6 +536,7 @@ ${c_bold}${c_cyan}Model & Prompt Management:${c_reset}
   ${c_green}-sm, --scan-models${c_reset}        Scan for models in the current directory
   ${c_green}-d,  --delete${c_reset}             Delete a model, showing disk usage per model + total
   ${c_green}-m,  --modellistedit${c_reset}      Manually edit the model list file
+  ${c_green}-tn, --tune${c_reset} [MODEL|--dry-run] Tune the MoE cache of a model and save the result
   ${c_green}-ps, --scan-prompts${c_reset}       Scan for .txt prompt files
   ${c_green}-pd, --delete-prompt${c_reset}      Delete a saved prompt entry
   ${c_green}-pe, --edit-prompts${c_reset}       Manually edit the prompt list file
@@ -532,6 +559,7 @@ ${c_bold}${c_cyan}Script Options:${c_reset}
 
 ${c_bold}${c_cyan}Examples:${c_reset}
   llm ${c_green}-he 192.168.1.100${c_reset}     Launch Hermes connected to a remote remote server
+  llm ${c_green}--tune${c_reset} Sage           Benchmark -cmoe/--moe-cache-mib for a model, offer to save
   llm                       Launch the interactive model picker menu
 "
 }
@@ -838,6 +866,7 @@ configure_ram_settings() {
                 "2)" "Prompt cache MiB" "[$RAM_CACHE_MIB]" "llama-server host prompt cache (0=off, -1=unlimited)" \
                 "3)" "Context checkpoints" "[$RAM_CTXCP]" "per-slot KV checkpoint copies (0=off)" \
                 "4)" "Idle unload sec" "[$RAM_IDLE_SEC]" "server unloads the model when idle (1+ = seconds, -1 = never)" \
+                "5)" "Projector in RAM" "[$([ "$RAM_MMPROJ_CPU" = 1 ] && echo yes || echo no)]" "mmproj/vision weights on CPU, frees VRAM for cache/KV" \
                 "R)" "Reset to defaults" "" "" |
             fzf --prompt="RAM > " | awk '{print $1}' | tr -d ')'
         )
@@ -850,8 +879,10 @@ configure_ram_settings() {
                [[ "$v" =~ ^[0-9]+$ ]] && RAM_CTXCP="$v" ;;
             4) read -p "Idle unload seconds (current: $RAM_IDLE_SEC, -1=never, 1+): " v
                [[ "$v" =~ ^-?[0-9]+$ ]] && [ "$v" -ge -1 ] && [ "$v" != "0" ] && RAM_IDLE_SEC="$v" ;;
+            5) [ "$RAM_MMPROJ_CPU" = "1" ] && RAM_MMPROJ_CPU=0 || RAM_MMPROJ_CPU=1 ;;
             R) RAM_NO_REPACK=$RAM_DEF_NO_REPACK; RAM_CACHE_MIB=$RAM_DEF_CACHE_MIB
-               RAM_CTXCP=$RAM_DEF_CTXCP; RAM_IDLE_SEC=$RAM_DEF_IDLE_SEC ;;
+               RAM_CTXCP=$RAM_DEF_CTXCP; RAM_IDLE_SEC=$RAM_DEF_IDLE_SEC
+               RAM_MMPROJ_CPU=$RAM_DEF_MMPROJ_CPU ;;
         esac
     done
 }
@@ -934,7 +965,7 @@ configure_settings() {
         fi
         repack_state="repack"
         [ "$RAM_NO_REPACK" = "1" ] && repack_state="no-repack"
-        printf "%-3s %-25s %-22s %b%s%b\n" "20)" "Memory / RAM" "[$repack_state,cache:${RAM_CACHE_MIB}M,ckpt:${RAM_CTXCP},idle:${RAM_IDLE_SEC}s]" "$w_desc" "- repack, prompt cache, checkpoints, idle unload" "$w_res"
+        printf "%-3s %-25s %-22s %b%s%b\n" "20)" "Memory / RAM" "[$repack_state,cache:${RAM_CACHE_MIB}M,ckpt:${RAM_CTXCP},idle:${RAM_IDLE_SEC}s,mmproj:$([ "$RAM_MMPROJ_CPU" = 1 ] && echo ram || echo gpu)]" "$w_desc" "- repack, prompt cache, checkpoints, idle unload, projector" "$w_res"
         printf "%-3s %-25s %-22s %b%s%b\n" "S)" "Save & Exit" "" "" "" ""
         printf "%-3s %-25s %-22s %b%s%b\n" "R)" "Save & Run Model" "" "" "" ""
         )
@@ -1029,6 +1060,7 @@ RAM_NO_REPACK="$RAM_NO_REPACK"
 RAM_CACHE_MIB="$RAM_CACHE_MIB"
 RAM_CTXCP="$RAM_CTXCP"
 RAM_IDLE_SEC="$RAM_IDLE_SEC"
+RAM_MMPROJ_CPU="$RAM_MMPROJ_CPU"
 EOF
                 echo "Settings saved to $SETTINGS_FILE"
                 break
@@ -1059,6 +1091,7 @@ RAM_NO_REPACK="$RAM_NO_REPACK"
 RAM_CACHE_MIB="$RAM_CACHE_MIB"
 RAM_CTXCP="$RAM_CTXCP"
 RAM_IDLE_SEC="$RAM_IDLE_SEC"
+RAM_MMPROJ_CPU="$RAM_MMPROJ_CPU"
 EOF
                 echo "Settings saved. Launching model picker..."
                 # Rebuild LLM_DEFAULTS dynamically before running
@@ -2380,6 +2413,12 @@ run_model() {
     esac
     # user override wins (llama-server last-wins)
 
+    # Projector placement (llm -s > 20) Memory / RAM > Projector in RAM): mtmd weights default
+    # to host RAM, so their VRAM goes to the MoE cache / KV instead. Appended last, but
+    # mmproj_cpu_flag() already yields to any explicit -mmdev/--mmproj-offload.
+    local _mmflag; _mmflag=$(mmproj_cpu_flag "$final_args")
+    [ -n "$_mmflag" ] && final_args="$final_args $_mmflag"
+
     # Setup model-specific speculative decoding lookup cache
     local safe_alias=$(echo "$selected_alias" | tr -dc 'a-zA-Z0-9_-')
     local model_cache="$BASE_DIR/cache/${safe_alias}.cache"
@@ -2420,6 +2459,286 @@ run_model() {
 }
 
 # =============================================================================
+# MoE cache tuning (mainline only): scripts/moe-cache-tune.py
+# =============================================================================
+# The tuner runs llama-server at 2 cache sizes x 3 --moe-cache-cpu-share values,
+# fits a time model and predicts the best --moe-cache-mib for every share. It owns
+# both flags, so they are stripped from the model line before it runs and the
+# measured pair is written back afterwards (with -cmoe if the line lacked it -
+# without experts in host memory the cache does nothing).
+
+# Tuner location: it ships inside the mainline tree (docs/moe-cache.md is there too).
+moe_tune_script() {
+    local cand
+    for cand in "$MOE_TUNE_SCRIPT" \
+                "$LLAMA_DIR/scripts/moe-cache-tune.py" \
+                "$BASE_DIR/llama.cpp-mainline/scripts/moe-cache-tune.py"; do
+        [ -n "$cand" ] && [ -f "$cand" ] && { printf '%s\n' "$cand"; return 0; }
+    done
+    return 1
+}
+
+# Drop --moe-cache-mib/--moe-cache-cpu-share (both spellings of the value) and
+# normalise the whitespace, so a re-tune never stacks duplicate flags.
+strip_moe_cache_flags() {
+    printf '%s' "$1" \
+        | sed -E 's/(^|[[:space:]])(--moe-cache-mib|--moe-cache-cpu-share)(=|[[:space:]]+)[0-9]*\.?[0-9]+/\1/g' \
+        | tr -s ' ' | sed -E 's/^ +//; s/ +$//'
+}
+
+# The cache only exists for MoE experts that stay in host memory: -cmoe, -ncmoe, -ot.
+has_moe_cpu_flag() {
+    case " $1 " in
+        *" -cmoe "*|*" --cpu-moe "*|*" -ncmoe "*|*" -ncmoe="*|*" --n-cpu-moe "*|*" --n-cpu-moe="*) return 0 ;;
+        *" -ot "*|*" -ot="*|*" --override-tensor "*|*" --override-tensor="*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+tune_moe_cache() {
+    local query="" dry=0 max_mib="" tuner_out="" markdown=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run)   dry=1; shift ;;
+            --max-mib)   [ -n "${2:-}" ] || { echo "[LLM] --max-mib needs a value" >&2; return 1; }
+                         max_mib="$2"; shift 2 ;;
+            --max-mib=*) max_mib="${1#*=}"; shift ;;
+            --out)       [ -n "${2:-}" ] || { echo "[LLM] --out needs a value" >&2; return 1; }
+                         tuner_out="$2"; shift 2 ;;
+            --out=*)     tuner_out="${1#*=}"; shift ;;
+            --markdown)  markdown=1; shift ;;
+            --)          shift ;;
+            -*)          echo "[LLM] Unknown --tune option: $1 (try: llm -h)" >&2; return 1 ;;
+            *)           if [ -z "$query" ]; then query="$1"; shift
+                         else echo "[LLM] Unexpected argument: $1" >&2; return 1; fi ;;
+        esac
+    done
+
+    if is_ik_backend; then
+        echo "[LLM] --tune needs the mainline backend: --moe-cache-mib/--moe-cache-cpu-share"
+        echo "[LLM] and -cmoe do not exist in ik_llama.cpp (it has no MoE cache)."
+        echo "[LLM] Switch with 'llm -b', then re-run 'llm --tune'."
+        return 1
+    fi
+    local server_bin="$LLAMA_DIR/build/bin/llama-server"
+    if [ ! -x "$server_bin" ]; then
+        echo "[LLM] Error: llama-server not compiled ($server_bin). Build with 'llm -c'." >&2
+        return 1
+    fi
+    if ! "$server_bin" --help 2>&1 | grep -q -- '--moe-cache-mib'; then
+        echo "[LLM] Error: $server_bin does not know --moe-cache-mib." >&2
+        echo "[LLM] Rebuild the backend ('llm -u') or apply the MoE cache patch." >&2
+        return 1
+    fi
+    local tuner; tuner=$(moe_tune_script) || {
+        echo "[LLM] Error: moe-cache-tune.py not found (looked in $LLAMA_DIR/scripts and" >&2
+        echo "[LLM] $BASE_DIR/llama.cpp-mainline/scripts). Point MOE_TUNE_SCRIPT at it." >&2
+        return 1
+    }
+    command -v python3 >/dev/null 2>&1 || { echo "[LLM] Error: python3 not found in PATH." >&2; return 1; }
+    [ -f "$MODEL_LIST_FILE" ] || { echo "[LLM] No models! Add some with 'llm -sm'." >&2; return 1; }
+
+    # Model picker: same rows/usage sort as run_model. A unique alias/substring pick
+    # skips fzf; anything else prefills the fzf query (llm --tune 35B).
+    local rows pick="" index selected_alias selected_path selected_custom
+    local -a hits=()
+    rows=$(awk -F'|' '{printf "%2d) %-20s [%s]\n", NR, $1, $3}' "$MODEL_LIST_FILE")
+    if [ -n "$query" ]; then
+        mapfile -t hits < <(awk -F'|' -v q="$query" 'index($1, q) {printf "%2d) %-20s [%s]\n", NR, $1, $3}' "$MODEL_LIST_FILE")
+        if [ "${#hits[@]}" -eq 1 ]; then
+            pick="${hits[0]}"
+        elif [ "${#hits[@]}" -eq 0 ]; then
+            echo "[LLM] No model matches '$query'. Run 'llm --tune' to list the models." >&2
+            return 1
+        fi
+    fi
+    if [ -z "$pick" ]; then
+        if [ ! -t 0 ]; then
+            if [ -n "$query" ]; then
+                echo "[LLM] '$query' is ambiguous (${#hits[@]} models) and stdin is not a terminal." >&2
+            else
+                echo "[LLM] No model given and stdin is not a terminal." >&2
+            fi
+            echo "[LLM] Pass a unique alias: llm --tune <alias>" >&2
+            return 1
+        fi
+        local -a fzf_args=(--prompt="MoE cache tune > ")
+        [ -n "$query" ] && fzf_args+=(--query "$query")
+        pick=$(printf '%s\n' "$rows" | fzf_with_usage models "${fzf_args[@]}")
+    fi
+    [ -z "$pick" ] && return 0
+    index=$(printf '%s' "$pick" | awk '{print $1}' | tr -d ')')
+    [ -n "$index" ] || { echo "[LLM] Could not parse the selected row: $pick" >&2; return 1; }
+    IFS='|' read -r selected_alias selected_path selected_custom <<< "$(sed "${index}q;d" "$MODEL_LIST_FILE")"
+    [ -f "$selected_path" ] || { echo "[LLM] Error: model file is missing: $selected_path" >&2; return 1; }
+
+    # Cheap MoE sniff on the GGUF header: experts live in ffn_*_(ch)exps tensors.
+    if ! head -c 33554432 -- "$selected_path" 2>/dev/null | LC_ALL=C grep -aq -E 'ffn_(up|down|gate|gate_up)_(ch)?exps'; then
+        echo "[LLM] Warning: no ffn_*_exps tensors in the header of $(basename "$selected_path");"
+        echo "[LLM] this looks like a dense model, and the MoE cache only applies to MoE experts."
+        local cont
+        read -rp "[LLM] Continue anyway? [y/N] " cont
+        [[ "$cont" =~ ^[Yy]$ ]] || return 0
+    fi
+
+    build_ram_args
+    local tune_flags added_cmoe=0
+    tune_flags=$(strip_moe_cache_flags "$DEFAULT_MODEL_ARGS $PROFILE_ARGS $selected_custom")
+    if ! has_moe_cpu_flag "$tune_flags"; then
+        tune_flags="$tune_flags -cmoe"; added_cmoe=1
+    fi
+    # Tune with the same projector placement the launch will use: a projector left on the
+    # GPU eats into the cache's room, while device_room() does not count it.
+    local _mmflag; _mmflag=$(mmproj_cpu_flag "$tune_flags")
+    [ -n "$_mmflag" ] && tune_flags="$tune_flags $_mmflag"
+    local -a cmd=("$server_bin" -m "$selected_path") tune_extra=()
+    read -r -a tune_extra <<< "$tune_flags"
+    cmd+=("${tune_extra[@]}")
+
+    local safe_alias; safe_alias=$(printf '%s' "$selected_alias" | tr -dc 'a-zA-Z0-9_-')
+    : "${tuner_out:=$BASE_DIR/cache/moe-tune/${safe_alias:-model}}"
+    local -a tuner_args=()
+    [ -n "$max_mib" ] && tuner_args+=(--max-mib "$max_mib")
+    [ "$markdown" = 1 ] && tuner_args+=(--markdown)
+    local -a tuner_args_full=("${tuner_args[@]}" --out "$tuner_out")
+
+    echo "[LLM] Tuning MoE cache for: $selected_alias"
+    echo "[LLM] Runs: 6 (2 cache sizes x 3 cpu shares), two generations each - this takes a while."
+    echo "[LLM] Server: ${cmd[*]}"
+    echo "[LLM] Reusable run dir: $tuner_out"
+    if [ "$dry" = 1 ]; then
+        printf '[LLM] Would run: '
+        printf '%q ' python3 "$tuner" "${tuner_args_full[@]}" -- "${cmd[@]}"; echo
+        echo "[LLM] (the pure-Python replay phase is split over cores in-process; LLM_TUNE_JOBS=1 disables)"
+        return 0
+    fi
+
+    local log; log=$(mktemp "${TMPDIR:-/tmp}/llm-moe-tune.XXXXXX") || return 1
+    local rc
+    # Run the tuner unmodified, but with its replay() swapped for a parallel version.
+    # tune() simulates the C++ MoE cache once per candidate (cache size x cpu share),
+    # i.e. 24 full passes over the recorded routing trace - 2-3 min of one core for a
+    # 2k-token calibration, and the passes are independent. The shim below simulates
+    # every share of one size in a fork pool and memoises the results, so the tuner
+    # keeps its own scheduling/fitting/output. Nothing is copied or patched; if
+    # upstream ever changes replay()'s signature the shim just passes calls through.
+    python3 - "$tuner" "${tuner_args_full[@]}" -- "${cmd[@]}" 2>&1 <<'PY' | tee "$log"
+import importlib.util
+import inspect
+import logging
+import multiprocessing
+import os
+import sys
+
+tuner = sys.argv[1]
+sys.argv = [tuner] + sys.argv[2:]          # hand the tuner its own argv back
+spec = importlib.util.spec_from_file_location("moe_cache_tune", tuner)
+mod = importlib.util.module_from_spec(spec)
+sys.modules["moe_cache_tune"] = mod
+spec.loader.exec_module(mod)
+
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+log = logging.getLogger("moe-cache-tune")
+
+jobs = int(os.environ.get("LLM_TUNE_JOBS") or 0)
+if jobs <= 0:                              # one worker per cpu-share, never more
+    jobs = min(len(getattr(mod, "SHARES", [0])), os.cpu_count() or 1)
+jobs = max(jobs, 1)
+
+# Only parallelise a replay() we actually understand. Upstream is free to change it;
+# a different name order/arity means we cannot know which value is the size and which
+# is the share, so we hand every call straight through instead of guessing.
+names = ["trace", "size_mib", "share", "skip_tokens"]
+try:
+    sig = list(inspect.signature(mod.replay).parameters)
+except (AttributeError, ValueError):
+    sig = []
+parallel = (jobs > 1 and sig == names and hasattr(mod, "SHARES")
+            and "fork" in multiprocessing.get_all_start_methods())
+
+if parallel:
+    real, memo, state = mod.replay, {}, {}
+    shares = list(mod.SHARES)
+
+    def one(share):
+        return real(state["trace"], state["size"], share, state["skip"])
+
+    def replay(*a, **kw):
+        if len(a) != 4 or kw:
+            return real(*a, **kw)
+        trace, size, share, skip = a
+        try:
+            if state.get("key") != (id(trace), size, skip):
+                state.update(trace=trace, size=size, skip=skip, key=(id(trace), size, skip))
+                if not state.get("announced"):
+                    log.info(f"replay: simulating {len(shares)} cpu shares per cache size on {jobs} processes")
+                    state["announced"] = True
+                with multiprocessing.get_context("fork").Pool(jobs) as pool:
+                    memo.clear()
+                    memo.update(zip((float(s) for s in shares), pool.map(one, shares)))
+            return memo[float(share)]
+        except Exception:                  # a worker died: fall back to the sequential pass
+            return real(*a, **kw)
+
+    mod.replay = replay
+
+mod.main()
+PY
+    rc=${PIPESTATUS[0]}
+    local rec
+    rec=$(grep -oE -- '--moe-cache-mib [0-9]+ --moe-cache-cpu-share [0-9.]+' "$log" | tail -n 1)
+    if [ -z "$rec" ]; then
+        if [ "$rc" -eq 0 ] && grep -q -- 'all experts fit' "$log"; then
+            echo
+            echo "[LLM] All experts fit on the GPU: no cache is needed, keep the entry as is."
+            rm -f "$log"; return 0
+        fi
+        echo
+        echo "[LLM] No recommendation (tuner exit status $rc)."
+        if grep -qls 'cannot meet free memory target' "$tuner_out"/*.log 2>/dev/null; then
+            echo "[LLM] Hint: this model line pins the GPU (-fitt/--fit-target), so llama-server"
+            echo "[LLM] cannot give the MoE cache any room. Raise the target in field 3 for tuning."
+        fi
+        echo "[LLM] Fix the error above and re-run: llm --tune $selected_alias"
+        echo "[LLM] Logs: $tuner_out"
+        rm -f "$log"; return 1
+    fi
+
+    local current new_args
+    current=$(strip_moe_cache_flags "$selected_custom")
+    if [ "$added_cmoe" = 1 ]; then
+        new_args="$current${current:+ }-cmoe $rec"
+    else
+        new_args="$current${current:+ }$rec"
+    fi
+    echo
+    echo "[LLM] measured:    $rec"
+    echo "[LLM] entry now:   [${current}] ($selected_alias)"
+    echo "[LLM] entry after: [${new_args}]"
+    [ "$added_cmoe" = 1 ] && echo "[LLM] (-cmoe is new: the cache needs the experts in host memory)"
+    local ans got=0
+    read -rp "[LLM] Save this to the model line in $MODEL_LIST_FILE? [Y/n] " ans && got=1
+    [ "$got" = 1 ] || printf '\n'   # EOF (no terminal / Ctrl-D): never write without an answer
+    if [ "$got" = 0 ] || [[ ! "${ans:-Y}" =~ ^[Yy]$ ]]; then
+        echo "[LLM] Not saved. Re-run: llm --tune $selected_alias"
+        rm -f "$log"; return 0
+    fi
+
+    local tmp; tmp=$(mktemp) || { rm -f "$log"; return 1; }
+    chmod --reference="$MODEL_LIST_FILE" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+    if ! LLM_NEW_ARGS="$new_args" awk -F'|' -v OFS='|' -v idx="$index" '
+            NR == idx { print $1, $2, ENVIRON["LLM_NEW_ARGS"]; next }
+            { print }' "$MODEL_LIST_FILE" > "$tmp"; then
+        rm -f "$tmp" "$log"
+        echo "[LLM] Error: could not rewrite $MODEL_LIST_FILE" >&2
+        return 1
+    fi
+    mv "$tmp" "$MODEL_LIST_FILE"
+    rm -f "$log"
+    echo "[LLM] Saved: $(sed -n "${index}p" "$MODEL_LIST_FILE")"
+}
+
+# =============================================================================
 # Main Entry Point
 # =============================================================================
 
@@ -2433,6 +2752,7 @@ case "$1" in
     -e|--edit)        EXTRA_ARGS=("${@:2}"); edit_script ;;
     -sm|--scan-models) EXTRA_ARGS=("${@:2}"); scan_models ;;
     -s|--settings)    EXTRA_ARGS=("${@:2}"); configure_settings ;;
+    -tn|--tune)       EXTRA_ARGS=("${@:2}"); tune_moe_cache "${EXTRA_ARGS[@]}" ;;
     -d|--delete)      EXTRA_ARGS=("${@:2}"); delete_model ;;
     -r|--run-silly)   EXTRA_ARGS=("${@:2}"); run_sillytavern_standalone ;;
     -dh|--run-deepseek) EXTRA_ARGS=("${@:3}"); run_deepseek_standalone "$2" ;;
