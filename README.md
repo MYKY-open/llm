@@ -110,6 +110,8 @@ llm -pi             # Launch Pi coding agent
 llm -he             # Launch Hermes agent
 llm -u              # Upgrade llama.cpp, engines, and installed frontends
 llm -s              # Interactive sampling settings (temp, top-p, min-p, etc.)
-#                      P) applies a sampler preset: greedy | subtle | normal | xtc | mirostat
+#                      P) applies a sampler preset: greedy | normal | xtc | mirostat | star
+#                      21/22) dynamic temperature: --dynatemp-range / --dynatemp-exp
+#                      (base temp +/- range scaled by entropy: cool when sure, hot when lost)
 llm -b              # Switch active llama.cpp backend
 ```

@@ -72,6 +72,20 @@ build_spec_args() {
     fi
 }
 
+# Dynamic ("adaptive") temperature = llama_sampler_init_temp_ext(temp, delta, exponent):
+#   entropy of the candidate softmax is normalised to 0..1, then
+#   dyn_temp = max(temp - delta, 0) + 2*delta * entropy^exponent
+# so delta is a +/- swing around the base --temp, not an offset. Confident steps
+# (low entropy) run cooler, uncertain steps run hotter. Upstream default is
+# delta 0.0 = off, so nothing is passed unless `llm -s` opts in. Mirostat owns the
+# sampler chain and ignores temperature, so skip there (temp is forced to 1.0).
+# mainline and ik_llama.cpp spell both flags the same way.
+build_dynatemp_args() {
+    [ "$S_MIROSTAT" = "0" ] || return 0
+    case "$S_DYNATEMP_RANGE" in ""|0|0.0|0.00) return 0 ;; esac
+    echo "--dynatemp-range $S_DYNATEMP_RANGE --dynatemp-exp ${S_DYNATEMP_EXP:-1.0} "
+}
+
 # Per-model args (llm_models.txt field 3) and CLI args are written in mainline
 # spelling. Rewrite the spec-type names when an ik build is active. Idempotent.
 translate_spec_args_ik() {
@@ -226,10 +240,12 @@ SETTINGS_FILE="$CONFIG_DIR/llm_settings.conf"
 if [ -f "$SETTINGS_FILE" ]; then
     source "$SETTINGS_FILE"
 else
-    S_TEMP="0.9"
+    S_TEMP="0.7"
+    S_DYNATEMP_RANGE="0.2"
+    S_DYNATEMP_EXP="1.0"
     S_TOP_P="1.0"
     S_TOP_K="0"
-    S_MIN_P="0.05"
+    S_MIN_P="0.0"
     S_XTC_PROB="0.0"
     S_XTC_THRESH="0.1"
     S_TFS="1.0"
@@ -249,6 +265,8 @@ else
     
     cat > "$SETTINGS_FILE" <<EOF
 S_TEMP="$S_TEMP"
+S_DYNATEMP_RANGE="$S_DYNATEMP_RANGE"
+S_DYNATEMP_EXP="$S_DYNATEMP_EXP"
 S_TOP_P="$S_TOP_P"
 S_TOP_K="$S_TOP_K"
 S_MIN_P="$S_MIN_P"
@@ -278,6 +296,9 @@ fi
 
 : "${S_XTC_PROB:=0.0}"
 : "${S_XTC_THRESH:=0.1}"
+# Settings files written before dynatemp existed carry no keys -> off by default.
+: "${S_DYNATEMP_RANGE:=0.0}"
+: "${S_DYNATEMP_EXP:=1.0}"
 : "${RAM_NO_REPACK:=$RAM_DEF_NO_REPACK}"
 : "${RAM_CACHE_MIB:=$RAM_DEF_CACHE_MIB}"
 : "${RAM_CTXCP:=$RAM_DEF_CTXCP}"
@@ -298,6 +319,7 @@ else
 fi
 LLM_DEFAULTS+="--top-p $S_TOP_P --top-k $S_TOP_K --min-p $S_MIN_P "
 [ -n "$S_XTC_PROB" ] && [ "$S_XTC_PROB" != "0.0" ] && [ "$S_XTC_PROB" != "0" ] && LLM_DEFAULTS+="--xtc-probability $S_XTC_PROB --xtc-threshold $S_XTC_THRESH "
+LLM_DEFAULTS+="$(build_dynatemp_args)"
 LLM_DEFAULTS+="--typical $S_TYPICAL --mirostat $S_MIROSTAT --mirostat-lr $S_MIROSTAT_LR --mirostat-ent $S_MIROSTAT_ENT "
 LLM_DEFAULTS+="--presence-penalty $S_PRESENCE --frequency-penalty $S_FREQUENCY --repeat-penalty $S_PENALTY_REPEAT --repeat-last-n $S_PENALTY_LAST_N "
 _spec_args=$(build_spec_args)
@@ -892,17 +914,16 @@ configure_ram_settings() {
 # flipped character details; temp 0.4 + XTC scored the only true ambivalence
 # read of any local config. "normal" is the old everyday default.
 # Note: when mirostat != 0 the script forces --temp 1.0 a few lines above.
+# "star" is the only preset that sets S_DYNATEMP_*; every other case zeroes it.
 apply_sampler_preset() {
     local p="$1"
     S_MIROSTAT="0"; S_MIROSTAT_LR="0.1"; S_MIROSTAT_ENT="5.0"
     S_PRESENCE="0.0"; S_FREQUENCY="0.0"; S_TYPICAL="1.0"
     S_PENALTY_REPEAT="1.0"; S_PENALTY_LAST_N="64"
+    S_DYNATEMP_RANGE="0.0"; S_DYNATEMP_EXP="1.0"
     case "$p" in
         greedy)
             S_TEMP="0.0"; S_TOP_P="1.0"; S_TOP_K="0";   S_MIN_P="0.0"
-            S_XTC_PROB="0.0" ;;
-        subtle)
-            S_TEMP="0.3"; S_TOP_P="1.0"; S_TOP_K="2";   S_MIN_P="0.0"
             S_XTC_PROB="0.0" ;;
         normal)
             S_TEMP="1.0"; S_TOP_P="1.0"; S_TOP_K="5";   S_MIN_P="0.05"
@@ -913,15 +934,23 @@ apply_sampler_preset() {
         mirostat)
             S_TEMP="1.0"; S_TOP_P="0.95"; S_TOP_K="0";  S_MIN_P="0.0"
             S_XTC_PROB="0.0"; S_MIROSTAT="2" ;;
+        star)
+            # temp 0.7 +/-0.2 by normalized entropy: flat distributions run hotter,
+            # near-certain ones stay cool and on the rails.
+            S_TEMP="0.7"; S_TOP_P="1.0"; S_TOP_K="0"; S_MIN_P="0.0"
+            S_XTC_PROB="0.0"
+            S_DYNATEMP_RANGE="0.2"; S_DYNATEMP_EXP="1.0" ;;
     esac
 }
 
 # Which preset do the current values correspond to? "custom" when hand-tuned.
 current_sampler_preset() {
     if [ "$S_MIROSTAT" != "0" ]; then echo mirostat; return; fi
+    case "$S_DYNATEMP_RANGE" in
+        ""|0|0.0|0.00) ;;
+        *) echo star; return ;;
+    esac
     if [ "$S_TEMP" = "0.0" ] || [ "$S_TEMP" = "0" ]; then echo greedy; return; fi
-    if [ "$S_TEMP" = "0.3" ] && [ "$S_TOP_K" = "2" ] \
-       && { [ "$S_XTC_PROB" = "0.0" ] || [ "$S_XTC_PROB" = "0" ]; }; then echo subtle; return; fi
     if [ "$S_XTC_PROB" != "0.0" ] && [ "$S_XTC_PROB" != "0" ]; then echo xtc; return; fi
     if [ "$S_TEMP" = "1.0" ] && [ "$S_TOP_K" = "5" ] && [ "$S_MIN_P" = "0.05" ]; then echo normal; return; fi
     echo custom
@@ -933,7 +962,7 @@ configure_settings() {
         local w_res="\e[0m"
         local preset_now=$(current_sampler_preset)
         local options=$(
-            printf "%-3s %-25s %-22s %b%s%b\n" "P)" "Preset" "[$preset_now]" "$w_desc" "- one-shot: greedy / subtle / normal / xtc / mirostat" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "P)" "Preset" "[$preset_now]" "$w_desc" "- one-shot: greedy / normal / xtc / mirostat / star" "$w_res"
             if [ "$S_MIROSTAT" == "0" ]; then
             printf "%-3s %-25s %-22s %b%s%b\n" "1)" "Temperature" "[$S_TEMP]" "$w_desc" "- Controls randomness (0 = greedy, higher = creative)" "$w_res"
             fi
@@ -966,6 +995,10 @@ configure_settings() {
         repack_state="repack"
         [ "$RAM_NO_REPACK" = "1" ] && repack_state="no-repack"
         printf "%-3s %-25s %-22s %b%s%b\n" "20)" "Memory / RAM" "[$repack_state,cache:${RAM_CACHE_MIB}M,ckpt:${RAM_CTXCP},idle:${RAM_IDLE_SEC}s,mmproj:$([ "$RAM_MMPROJ_CPU" = 1 ] && echo ram || echo gpu)]" "$w_desc" "- repack, prompt cache, checkpoints, idle unload, projector" "$w_res"
+        if [ "$S_MIROSTAT" == "0" ]; then
+        printf "%-3s %-25s %-22s %b%s%b\n" "21)" "Dyn Temp Range" "[$S_DYNATEMP_RANGE]" "$w_desc" "- Adaptive temp: base +/- this, scaled by entropy (0 = off)" "$w_res"
+        printf "%-3s %-25s %-22s %b%s%b\n" "22)" "Dyn Temp Exp" "[$S_DYNATEMP_EXP]" "$w_desc" "- Entropy curve: 1.0 linear, >1 only very uncertain steps heat up" "$w_res"
+        fi
         printf "%-3s %-25s %-22s %b%s%b\n" "S)" "Save & Exit" "" "" "" ""
         printf "%-3s %-25s %-22s %b%s%b\n" "R)" "Save & Run Model" "" "" "" ""
         )
@@ -1022,10 +1055,10 @@ configure_settings() {
             P)
                 local pv=$(printf '%s\n' \
                         "greedy - deterministic, no reroll, never flips details" \
-                        "subtle - temp 0.3 / top-k 2, best measured local RP (29.3/32)" \
                         "normal - temp 1.0 / top-k 5, the old default" \
                         "xtc - temp 0.4 / top-k 40 / XTC 0.5, deepest reads (writes longer)" \
                         "mirostat - entropy target 2 / 5.0, forces --temp 1.0" \
+                        "star - temp 0.7 +/-0.2 by entropy, cool when sure" \
                          | fzf --prompt="Sampler preset > " | awk '{print $1}')
                 if [ -n "$pv" ]; then
                     apply_sampler_preset "$pv"
@@ -1034,9 +1067,15 @@ configure_settings() {
                 fi
                 ;;
             20) configure_ram_settings ;;
+            21) read -p "Dyn temp range (current: $S_DYNATEMP_RANGE, 0 = off, e.g. 0.4): " val
+                [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]] && S_DYNATEMP_RANGE="$val" ;;
+            22) read -p "Dyn temp exponent (current: $S_DYNATEMP_EXP, default 1.0): " val
+                [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]] && S_DYNATEMP_EXP="$val" ;;
             S) 
                 cat > "$SETTINGS_FILE" <<EOF
 S_TEMP="$S_TEMP"
+S_DYNATEMP_RANGE="$S_DYNATEMP_RANGE"
+S_DYNATEMP_EXP="$S_DYNATEMP_EXP"
 S_TOP_P="$S_TOP_P"
 S_TOP_K="$S_TOP_K"
 S_MIN_P="$S_MIN_P"
@@ -1068,6 +1107,8 @@ EOF
             R)
                 cat > "$SETTINGS_FILE" <<EOF
 S_TEMP="$S_TEMP"
+S_DYNATEMP_RANGE="$S_DYNATEMP_RANGE"
+S_DYNATEMP_EXP="$S_DYNATEMP_EXP"
 S_TOP_P="$S_TOP_P"
 S_TOP_K="$S_TOP_K"
 S_MIN_P="$S_MIN_P"
@@ -1102,6 +1143,7 @@ EOF
                 fi
                 LLM_DEFAULTS+="--top-p $S_TOP_P --top-k $S_TOP_K --min-p $S_MIN_P "
                 [ -n "$S_XTC_PROB" ] && [ "$S_XTC_PROB" != "0.0" ] && [ "$S_XTC_PROB" != "0" ] && LLM_DEFAULTS+="--xtc-probability $S_XTC_PROB --xtc-threshold $S_XTC_THRESH "
+                LLM_DEFAULTS+="$(build_dynatemp_args)"
                 LLM_DEFAULTS+="--typical $S_TYPICAL --mirostat $S_MIROSTAT --mirostat-lr $S_MIROSTAT_LR --mirostat-ent $S_MIROSTAT_ENT "
                 LLM_DEFAULTS+="--presence-penalty $S_PRESENCE --frequency-penalty $S_FREQUENCY --repeat-penalty $S_PENALTY_REPEAT --repeat-last-n $S_PENALTY_LAST_N "
                 [ "$S_SPEC_TYPE" != "none" ] && LLM_DEFAULTS+="$(build_spec_args)"
@@ -1863,23 +1905,18 @@ run_pi_standalone() {
 
     const models = cfg.providers["llama-local"].models;
     const maxOut = Math.floor(ctx * 0.5);
-    const isQwen = /qwen/i.test(alias);
-    const thinkingLevelMap = isQwen ? {
-        off: "none",
+    // llama.cpp template dialect: effort rides in chat_template_kwargs next to an
+    // explicit enable_thinking (see compat below). Use only levels effort-aware
+    // llama.cpp templates accept; off sends no effort at all (null), just
+    // enable_thinking=false, so the Qwen template cannot raise a conflict.
+    const thinkingLevelMap = {
+        off: null,
         minimal: "low",
         low: "low",
-        medium: "medium",
-        high: "xhigh",
-        xhigh: "xhigh",
-        max: "xhigh"
-    } : {
-        off: "none",
-        minimal: "low",
-        low: "low",
-        medium: "medium",
+        medium: "high",
         high: "high",
         xhigh: "xhigh",
-        max: "max"
+        max: "xhigh"
     };
 
     if (alias) {
@@ -1888,8 +1925,17 @@ run_pi_standalone() {
             contextWindow: ctx,
             maxTokens: maxOut,
             reasoning: true,
+            // llama.cpp: effort must ride in chat_template_kwargs next to an explicit
+            // enable_thinking. A top-level reasoning_effort is ignored while the server
+            // runs with --reasoning off, and the Qwen template then aborts with
+            // "enable_thinking=false with reasoning_effort=low".
             compat: {
-                supportsReasoningEffort: true,
+                supportsReasoningEffort: false,
+                thinkingFormat: "chat-template",
+                chatTemplateKwargs: {
+                    enable_thinking: { $var: "thinking.enabled" },
+                    reasoning_effort: { $var: "thinking.effort" }
+                },
                 requiresThinkingAsText: true
             },
             thinkingLevelMap: thinkingLevelMap
@@ -2101,31 +2147,35 @@ run_mykyagent_standalone() {
     cfg.providers = cfg.providers || {};
 
     const maxOut = Math.floor(ctx * 0.5);
-    const isQwen = /qwen/i.test(alias);
-    const thinkingLevelMap = isQwen ? {
-        off: "none",
+    // llama.cpp template dialect: effort rides in chat_template_kwargs next to an
+    // explicit enable_thinking (see compat below). Use only levels effort-aware
+    // llama.cpp templates accept; off sends no effort at all (null), just
+    // enable_thinking=false, so the Qwen template cannot raise a conflict.
+    const thinkingLevelMap = {
+        off: null,
         minimal: "low",
         low: "low",
-        medium: "medium",
-        high: "xhigh",
-        xhigh: "xhigh",
-        max: "xhigh"
-    } : {
-        off: "none",
-        minimal: "low",
-        low: "low",
-        medium: "medium",
+        medium: "high",
         high: "high",
         xhigh: "xhigh",
-        max: "max"
+        max: "xhigh"
     };
 
     const modelEntry = {
         contextWindow: ctx,
         maxTokens: maxOut,
         reasoning: true,
+        // llama.cpp: effort must ride in chat_template_kwargs next to an explicit
+        // enable_thinking. A top-level reasoning_effort is ignored while the server
+        // runs with --reasoning off, and the Qwen template then aborts with
+        // "enable_thinking=false with reasoning_effort=low".
         compat: {
-            supportsReasoningEffort: true,
+            supportsReasoningEffort: false,
+            thinkingFormat: "chat-template",
+            chatTemplateKwargs: {
+                enable_thinking: { $var: "thinking.enabled" },
+                reasoning_effort: { $var: "thinking.effort" }
+            },
             requiresThinkingAsText: true
         },
         thinkingLevelMap: thinkingLevelMap
@@ -2290,23 +2340,18 @@ run_littlecoder_standalone() {
 
     const models = cfg.providers["llamacpp"].models;
     const maxOut = Math.floor(ctx * 0.5);
-    const isQwen = /qwen/i.test(alias);
-    const thinkingLevelMap = isQwen ? {
-        off: "none",
+    // llama.cpp template dialect: effort rides in chat_template_kwargs next to an
+    // explicit enable_thinking (see compat below). Use only levels effort-aware
+    // llama.cpp templates accept; off sends no effort at all (null), just
+    // enable_thinking=false, so the Qwen template cannot raise a conflict.
+    const thinkingLevelMap = {
+        off: null,
         minimal: "low",
         low: "low",
-        medium: "medium",
-        high: "xhigh",
-        xhigh: "xhigh",
-        max: "xhigh"
-    } : {
-        off: "none",
-        minimal: "low",
-        low: "low",
-        medium: "medium",
+        medium: "high",
         high: "high",
         xhigh: "xhigh",
-        max: "max"
+        max: "xhigh"
     };
 
     if (alias) {
@@ -2315,8 +2360,17 @@ run_littlecoder_standalone() {
             contextWindow: ctx,
             maxTokens: maxOut,
             reasoning: true,
+            // llama.cpp: effort must ride in chat_template_kwargs next to an explicit
+            // enable_thinking. A top-level reasoning_effort is ignored while the server
+            // runs with --reasoning off, and the Qwen template then aborts with
+            // "enable_thinking=false with reasoning_effort=low".
             compat: {
-                supportsReasoningEffort: true,
+                supportsReasoningEffort: false,
+                thinkingFormat: "chat-template",
+                chatTemplateKwargs: {
+                    enable_thinking: { $var: "thinking.enabled" },
+                    reasoning_effort: { $var: "thinking.effort" }
+                },
                 requiresThinkingAsText: true
             },
             thinkingLevelMap: thinkingLevelMap
