@@ -53,22 +53,78 @@ map_spec_type_ik() {
 }
 
 build_spec_args() {
-    case "$S_SPEC_TYPE" in ""|none) return 0 ;; esac
     local t="$S_SPEC_TYPE"
     if is_ik_backend; then
+        case "$t" in ""|none) return 0 ;; esac
         t=$(map_spec_type_ik "$t")
         if [ -z "$t" ]; then
             echo "[LLM] --spec-type $S_SPEC_TYPE has no ik_llama.cpp equivalent - not passed." >&2
             return 0
         fi
+        local kv=""
         if [ "$S_SPEC_N_MAX" != "0" ]; then
-            echo "--spec-type $t:n_max=$S_SPEC_N_MAX,n_min=${S_SPEC_N_MIN:-0} "
-        else
-            echo "--spec-type $t "
+            kv=":n_max=$S_SPEC_N_MAX,n_min=${S_SPEC_N_MIN:-0}"
+        elif [ "$S_SPEC_N_MIN" != "0" ]; then
+            kv=":n_min=$S_SPEC_N_MIN"
         fi
+        case "$S_SPEC_P_MIN" in
+            ""|0|0.0|0.00) ;;
+            *) if [ -n "$kv" ]; then kv+=",p_min=$S_SPEC_P_MIN"; else kv=":p_min=$S_SPEC_P_MIN"; fi ;;
+        esac
+        echo "--spec-type $t$kv "
     else
-        echo "--spec-type $t "
-        [ "$S_SPEC_N_MAX" != "0" ] && echo "--spec-draft-n-max $S_SPEC_N_MAX --spec-draft-n-min $S_SPEC_N_MIN "
+        # Keep n-max/n-min global too: a model line can set --spec-type/md itself.
+        case "$t" in ""|none) ;; *) echo "--spec-type $t " ;; esac
+        [ "$S_SPEC_N_MAX" != "0" ] && echo "--spec-draft-n-max $S_SPEC_N_MAX "
+        [ "$S_SPEC_N_MIN" != "0" ] && echo "--spec-draft-n-min $S_SPEC_N_MIN "
+    fi
+}
+
+# Draft/MTP/DSpark runtime knobs that are not part of the type/budget selection.
+# They are emitted globally even when S_SPEC_TYPE=none: per-model lines can enable
+# MTP/DSpark (e.g. `llm --mtp` writes -md/--spec-type into llm_models.txt), and
+# these settings must still apply to those launches. Only non-default values emit
+# flags; the draft KV defaults are q8_0 (main KV is q8_0 too).
+# ik_llama.cpp only accepts its own subset (-ctkd/-ctvd, -ps, p_min inside the spec
+# type), so skip the rest there instead of passing unknown flags.
+build_draft_args() {
+    local out=""
+    if is_ik_backend; then
+        case "$S_SPEC_CTK" in ""|f16) ;; *) out+="-ctkd $S_SPEC_CTK " ;; esac
+        case "$S_SPEC_CTV" in ""|f16) ;; *) out+="-ctvd $S_SPEC_CTV " ;; esac
+        case "$S_SPEC_P_SPLIT" in ""|0.1|0.10) ;; *) out+="-ps $S_SPEC_P_SPLIT " ;; esac
+    else
+        case "$S_SPEC_P_MIN" in ""|0|0.0|0.00) ;; *) out+="--spec-draft-p-min $S_SPEC_P_MIN " ;; esac
+        case "$S_SPEC_P_SPLIT" in ""|0.1|0.10) ;; *) out+="--spec-draft-p-split $S_SPEC_P_SPLIT " ;; esac
+        [ "$S_SPEC_SAMPLING" != "greedy" ] && out+="--spec-draft-sampling $S_SPEC_SAMPLING "
+        [ "$S_SPEC_BACKEND_SAMPLING" = "0" ] && out+="--no-spec-draft-backend-sampling "
+        [ "$S_SPEC_N_UBATCH" != "0" ] && out+="--spec-draft-n-ubatch $S_SPEC_N_UBATCH "
+        [ "$S_SPEC_THREADS" != "0" ] && out+="--spec-draft-threads $S_SPEC_THREADS "
+        [ "$S_SPEC_CMOE" = "1" ] && out+="-cmoed "
+        case "$S_SPEC_CTK" in ""|f16) ;; *) out+="-ctkd $S_SPEC_CTK " ;; esac
+        case "$S_SPEC_CTV" in ""|f16) ;; *) out+="-ctvd $S_SPEC_CTV " ;; esac
+    fi
+    printf '%s' "$out"
+}
+
+build_llm_defaults() {
+    if [ "$S_MIROSTAT" != "0" ]; then
+        LLM_DEFAULTS="--temp 1.0 "
+    else
+        LLM_DEFAULTS="--temp $S_TEMP "
+    fi
+    LLM_DEFAULTS+="--top-p $S_TOP_P --top-k $S_TOP_K --min-p $S_MIN_P "
+    [ -n "$S_XTC_PROB" ] && [ "$S_XTC_PROB" != "0.0" ] && [ "$S_XTC_PROB" != "0" ] && LLM_DEFAULTS+="--xtc-probability $S_XTC_PROB --xtc-threshold $S_XTC_THRESH "
+    LLM_DEFAULTS+="$(build_dynatemp_args)"
+    LLM_DEFAULTS+="--typical $S_TYPICAL --mirostat $S_MIROSTAT --mirostat-lr $S_MIROSTAT_LR --mirostat-ent $S_MIROSTAT_ENT "
+    LLM_DEFAULTS+="--presence-penalty $S_PRESENCE --frequency-penalty $S_FREQUENCY --repeat-penalty $S_PENALTY_REPEAT --repeat-last-n $S_PENALTY_LAST_N "
+    LLM_DEFAULTS+="$(build_spec_args)"
+    LLM_DEFAULTS+="$(build_draft_args)"
+    if [ "$S_CTX_SIZE" != "0" ] && [ -n "$S_CTX_SIZE" ]; then
+        LLM_DEFAULTS+="-c $S_CTX_SIZE "
+    fi
+    if [ -n "$S_DRAFT_MODEL" ] && [ "$S_DRAFT_MODEL" != '""' ]; then
+        LLM_DEFAULTS+="-md $S_DRAFT_MODEL "
     fi
 }
 
@@ -236,6 +292,50 @@ RAM_DEF_IDLE_SEC=600
 # 1 = projector stays in RAM (default), 0 = offload it to the GPU.
 RAM_DEF_MMPROJ_CPU=1
 
+save_settings() {
+    cat > "$SETTINGS_FILE" <<EOF
+S_TEMP="$S_TEMP"
+S_DYNATEMP_RANGE="$S_DYNATEMP_RANGE"
+S_DYNATEMP_EXP="$S_DYNATEMP_EXP"
+S_TOP_P="$S_TOP_P"
+S_TOP_K="$S_TOP_K"
+S_MIN_P="$S_MIN_P"
+S_XTC_PROB="$S_XTC_PROB"
+S_XTC_THRESH="$S_XTC_THRESH"
+S_TFS="$S_TFS"
+S_TYPICAL="$S_TYPICAL"
+S_MIROSTAT="$S_MIROSTAT"
+S_MIROSTAT_LR="$S_MIROSTAT_LR"
+S_MIROSTAT_ENT="$S_MIROSTAT_ENT"
+S_PRESENCE="$S_PRESENCE"
+S_FREQUENCY="$S_FREQUENCY"
+S_PENALTY_REPEAT="$S_PENALTY_REPEAT"
+S_PENALTY_LAST_N="$S_PENALTY_LAST_N"
+S_SPEC_TYPE="$S_SPEC_TYPE"
+S_SPEC_N_MAX="$S_SPEC_N_MAX"
+S_SPEC_N_MIN="$S_SPEC_N_MIN"
+S_SPEC_P_MIN="$S_SPEC_P_MIN"
+S_SPEC_P_SPLIT="$S_SPEC_P_SPLIT"
+S_SPEC_SAMPLING="$S_SPEC_SAMPLING"
+S_SPEC_BACKEND_SAMPLING="$S_SPEC_BACKEND_SAMPLING"
+S_SPEC_N_UBATCH="$S_SPEC_N_UBATCH"
+S_SPEC_THREADS="$S_SPEC_THREADS"
+S_SPEC_CMOE="$S_SPEC_CMOE"
+S_SPEC_CTK="$S_SPEC_CTK"
+S_SPEC_CTV="$S_SPEC_CTV"
+S_CTX_SIZE="$S_CTX_SIZE"
+S_DRAFT_MODEL="$S_DRAFT_MODEL"
+S_CTK="$S_CTK"
+S_CTV="$S_CTV"
+S_FLASH_ATTN="$S_FLASH_ATTN"
+RAM_NO_REPACK="$RAM_NO_REPACK"
+RAM_CACHE_MIB="$RAM_CACHE_MIB"
+RAM_CTXCP="$RAM_CTXCP"
+RAM_IDLE_SEC="$RAM_IDLE_SEC"
+RAM_MMPROJ_CPU="$RAM_MMPROJ_CPU"
+EOF
+}
+
 SETTINGS_FILE="$CONFIG_DIR/llm_settings.conf"
 if [ -f "$SETTINGS_FILE" ]; then
     source "$SETTINGS_FILE"
@@ -260,38 +360,26 @@ else
     S_SPEC_TYPE="none"
     S_SPEC_N_MAX="0"
     S_SPEC_N_MIN="0"
+    S_SPEC_P_MIN="0.00"
+    S_SPEC_P_SPLIT="0.10"
+    S_SPEC_SAMPLING="greedy"
+    S_SPEC_BACKEND_SAMPLING="1"
+    S_SPEC_N_UBATCH="0"
+    S_SPEC_THREADS="0"
+    S_SPEC_CMOE="0"
+    S_SPEC_CTK="q8_0"
+    S_SPEC_CTV="q8_0"
     S_CTX_SIZE="0"
     S_DRAFT_MODEL=""
-    
-    cat > "$SETTINGS_FILE" <<EOF
-S_TEMP="$S_TEMP"
-S_DYNATEMP_RANGE="$S_DYNATEMP_RANGE"
-S_DYNATEMP_EXP="$S_DYNATEMP_EXP"
-S_TOP_P="$S_TOP_P"
-S_TOP_K="$S_TOP_K"
-S_MIN_P="$S_MIN_P"
-S_XTC_PROB="$S_XTC_PROB"
-S_XTC_THRESH="$S_XTC_THRESH"
-S_TFS="$S_TFS"
-S_TYPICAL="$S_TYPICAL"
-S_MIROSTAT="$S_MIROSTAT"
-S_MIROSTAT_LR="$S_MIROSTAT_LR"
-S_MIROSTAT_ENT="$S_MIROSTAT_ENT"
-S_PRESENCE="$S_PRESENCE"
-S_FREQUENCY="$S_FREQUENCY"
-S_PENALTY_REPEAT="$S_PENALTY_REPEAT"
-S_PENALTY_LAST_N="$S_PENALTY_LAST_N"
-S_SPEC_TYPE="$S_SPEC_TYPE"
-S_SPEC_N_MAX="$S_SPEC_N_MAX"
-S_SPEC_N_MIN="$S_SPEC_N_MIN"
-S_CTX_SIZE="$S_CTX_SIZE"
-S_DRAFT_MODEL="$S_DRAFT_MODEL"
-RAM_NO_REPACK="$RAM_DEF_NO_REPACK"
-RAM_CACHE_MIB="$RAM_DEF_CACHE_MIB"
-RAM_CTXCP="$RAM_DEF_CTXCP"
-RAM_IDLE_SEC="$RAM_DEF_IDLE_SEC"
-RAM_MMPROJ_CPU="$RAM_DEF_MMPROJ_CPU"
-EOF
+    S_CTK="q8_0"
+    S_CTV="q8_0"
+    S_FLASH_ATTN="on"
+    RAM_NO_REPACK="$RAM_DEF_NO_REPACK"
+    RAM_CACHE_MIB="$RAM_DEF_CACHE_MIB"
+    RAM_CTXCP="$RAM_DEF_CTXCP"
+    RAM_IDLE_SEC="$RAM_DEF_IDLE_SEC"
+    RAM_MMPROJ_CPU="$RAM_DEF_MMPROJ_CPU"
+    save_settings
 fi
 
 : "${S_XTC_PROB:=0.0}"
@@ -299,6 +387,38 @@ fi
 # Settings files written before dynatemp existed carry no keys -> off by default.
 : "${S_DYNATEMP_RANGE:=0.0}"
 : "${S_DYNATEMP_EXP:=1.0}"
+# Newer knobs (MTP/DSpark draft + context quantization) default to upstream behavior.
+: "${S_SPEC_P_MIN:=0.00}"
+: "${S_SPEC_P_SPLIT:=0.10}"
+: "${S_SPEC_SAMPLING:=greedy}"
+: "${S_SPEC_BACKEND_SAMPLING:=1}"
+: "${S_SPEC_N_UBATCH:=0}"
+: "${S_SPEC_THREADS:=0}"
+: "${S_SPEC_CMOE:=0}"
+: "${S_SPEC_CTK:=q8_0}"
+: "${S_SPEC_CTV:=q8_0}"
+: "${S_CTK:=q8_0}"
+: "${S_CTV:=q8_0}"
+: "${S_FLASH_ATTN:=on}"
+# KV quantization types accepted by both backends' llama-server --help.
+_kv_type_valid() {
+    case "$1" in f32|f16|bf16|f8_e4m3|q8_0|q4_0|q4_1|iq4_nl|q5_0|q5_1) return 0 ;; *) return 1 ;; esac
+}
+for _kv_var in S_CTK S_CTV S_SPEC_CTK S_SPEC_CTV; do
+    eval "_kv_val=\$$_kv_var"
+    _kv_type_valid "$_kv_val" || {
+        eval "$_kv_var=q8_0"
+    }
+done
+unset _kv_var _kv_val
+case "$S_FLASH_ATTN" in on|off|auto) ;; *) S_FLASH_ATTN=on ;; esac
+case "$S_SPEC_SAMPLING" in greedy|probabilistic) ;; *) S_SPEC_SAMPLING=greedy ;; esac
+case "$S_SPEC_BACKEND_SAMPLING" in 0|1) ;; *) S_SPEC_BACKEND_SAMPLING=1 ;; esac
+case "$S_SPEC_CMOE" in 0|1) ;; *) S_SPEC_CMOE=0 ;; esac
+[[ "$S_SPEC_P_MIN" =~ ^[0-9]+([.][0-9]+)?$ ]] || S_SPEC_P_MIN=0.00
+[[ "$S_SPEC_P_SPLIT" =~ ^[0-9]+([.][0-9]+)?$ ]] || S_SPEC_P_SPLIT=0.10
+[[ "$S_SPEC_N_UBATCH" =~ ^[0-9]+$ ]] || S_SPEC_N_UBATCH=0
+[[ "$S_SPEC_THREADS" =~ ^[0-9]+$ ]] || S_SPEC_THREADS=0
 : "${RAM_NO_REPACK:=$RAM_DEF_NO_REPACK}"
 : "${RAM_CACHE_MIB:=$RAM_DEF_CACHE_MIB}"
 : "${RAM_CTXCP:=$RAM_DEF_CTXCP}"
@@ -312,24 +432,7 @@ case "$RAM_NO_REPACK" in 0|1) ;; *) RAM_NO_REPACK=$RAM_DEF_NO_REPACK ;; esac
 [[ "$RAM_IDLE_SEC" =~ ^-?[0-9]+$ ]] && [ "$RAM_IDLE_SEC" -ge -1 ] && [ "$RAM_IDLE_SEC" != "0" ] \
     || RAM_IDLE_SEC=$RAM_DEF_IDLE_SEC
 
-if [ "$S_MIROSTAT" != "0" ]; then
-    LLM_DEFAULTS="--temp 1.0 "
-else
-    LLM_DEFAULTS="--temp $S_TEMP "
-fi
-LLM_DEFAULTS+="--top-p $S_TOP_P --top-k $S_TOP_K --min-p $S_MIN_P "
-[ -n "$S_XTC_PROB" ] && [ "$S_XTC_PROB" != "0.0" ] && [ "$S_XTC_PROB" != "0" ] && LLM_DEFAULTS+="--xtc-probability $S_XTC_PROB --xtc-threshold $S_XTC_THRESH "
-LLM_DEFAULTS+="$(build_dynatemp_args)"
-LLM_DEFAULTS+="--typical $S_TYPICAL --mirostat $S_MIROSTAT --mirostat-lr $S_MIROSTAT_LR --mirostat-ent $S_MIROSTAT_ENT "
-LLM_DEFAULTS+="--presence-penalty $S_PRESENCE --frequency-penalty $S_FREQUENCY --repeat-penalty $S_PENALTY_REPEAT --repeat-last-n $S_PENALTY_LAST_N "
-_spec_args=$(build_spec_args)
-LLM_DEFAULTS+="$_spec_args"
-if [ "$S_CTX_SIZE" != "0" ] && [ -n "$S_CTX_SIZE" ]; then
-    LLM_DEFAULTS+="-c $S_CTX_SIZE "
-fi
-if [ -n "$S_DRAFT_MODEL" ] && [ "$S_DRAFT_MODEL" != '""' ]; then
-    LLM_DEFAULTS+="-md $S_DRAFT_MODEL "
-fi
+build_llm_defaults
 
 
 set_backend_defaults() {
@@ -357,12 +460,12 @@ set_backend_defaults() {
             # -ub 512, not 1024: on a CPU build the compute buffer scales with ubatch
             # (measured 310 MiB @512 vs 620 MiB @1024 on ling-3.0-tiny) and the bench
             # delta between them was inside noise, so the smaller ub is free RAM.
-            DEFAULT_MODEL_ARGS="$IK_TUNING --no-warmup -fa on -ctk q8_0 -ctv q8_0 -t $GEN_THREADS -tb $GEN_THREADS -ub 512 $LLM_DEFAULTS"
+            DEFAULT_MODEL_ARGS="$IK_TUNING --no-warmup -fa $S_FLASH_ATTN -ctk $S_CTK -ctv $S_CTV -t $GEN_THREADS -tb $GEN_THREADS -ub 512 $LLM_DEFAULTS"
             ;;
         *)
             LLAMA_REPO="https://github.com/ggerganov/llama.cpp.git"
             # Mainline llama.cpp defaults. CPU-only (no Vulkan copy = fast load), mmap+lazy, no spin.
-            DEFAULT_MODEL_ARGS="--poll 0 --poll-batch 0 --no-warmup -fa on -ctk q8_0 -ctv q8_0 --load-mode mmap --lazy-mode on --cpu-strict 1 --cpu-strict-batch 1 --prio -1 -t $GEN_THREADS -tb $GEN_THREADS -ub 1024 $LLM_DEFAULTS"
+            DEFAULT_MODEL_ARGS="--poll 0 --poll-batch 0 --no-warmup -fa $S_FLASH_ATTN -ctk $S_CTK -ctv $S_CTV --load-mode mmap --lazy-mode on --cpu-strict 1 --cpu-strict-batch 1 --prio -1 -t $GEN_THREADS -tb $GEN_THREADS -ub 1024 $LLM_DEFAULTS"
             ;;
     esac
 }
@@ -554,11 +657,12 @@ ${c_bold}${c_cyan}Standalone UIs & Agents:${c_reset}
   ${c_green}-O,  --run-odys${c_reset}           Launch Odysseus standalone
 
 ${c_bold}${c_cyan}Model & Prompt Management:${c_reset}
-  ${c_green}-s,  --settings${c_reset}           Launch interactive sampling settings menu
+  ${c_green}-s,  --settings${c_reset}           Settings hub: Sampling / MTP-DSpark / Context-KV / Memory-RAM
   ${c_green}-sm, --scan-models${c_reset}        Scan for models in the current directory
   ${c_green}-d,  --delete${c_reset}             Delete a model, showing disk usage per model + total
   ${c_green}-m,  --modellistedit${c_reset}      Manually edit the model list file
   ${c_green}-tn, --tune${c_reset} [MODEL|--dry-run] Tune the MoE cache of a model and save the result
+  ${c_green}--mtp${c_reset} [MODEL]                 Attach an MTP draft GGUF, tune n-max/p-min, save flags
   ${c_green}-ps, --scan-prompts${c_reset}       Scan for .txt prompt files
   ${c_green}-pd, --delete-prompt${c_reset}      Delete a saved prompt entry
   ${c_green}-pe, --edit-prompts${c_reset}       Manually edit the prompt list file
@@ -582,6 +686,7 @@ ${c_bold}${c_cyan}Script Options:${c_reset}
 ${c_bold}${c_cyan}Examples:${c_reset}
   llm ${c_green}-he 192.168.1.100${c_reset}     Launch Hermes connected to a remote remote server
   llm ${c_green}--tune${c_reset} Sage           Benchmark -cmoe/--moe-cache-mib for a model, offer to save
+  llm ${c_green}--mtp${c_reset} Swift --file mtp.gguf  Attach/tune an MTP draft and save the winning flags
   llm                       Launch the interactive model picker menu
 "
 }
@@ -889,8 +994,9 @@ configure_ram_settings() {
                 "3)" "Context checkpoints" "[$RAM_CTXCP]" "per-slot KV checkpoint copies (0=off)" \
                 "4)" "Idle unload sec" "[$RAM_IDLE_SEC]" "server unloads the model when idle (1+ = seconds, -1 = never)" \
                 "5)" "Projector in RAM" "[$([ "$RAM_MMPROJ_CPU" = 1 ] && echo yes || echo no)]" "mmproj/vision weights on CPU, frees VRAM for cache/KV" \
-                "R)" "Reset to defaults" "" "" |
-            fzf --prompt="RAM > " | awk '{print $1}' | tr -d ')'
+                "R)" "Reset to defaults" "" "" \
+                "B)" "Back" "" "" |
+            fzf --prompt="Memory / RAM > " | awk '{print $1}' | tr -d ')'
         )
         [ -z "$choice" ] && return
         case "$choice" in
@@ -905,6 +1011,7 @@ configure_ram_settings() {
             R) RAM_NO_REPACK=$RAM_DEF_NO_REPACK; RAM_CACHE_MIB=$RAM_DEF_CACHE_MIB
                RAM_CTXCP=$RAM_DEF_CTXCP; RAM_IDLE_SEC=$RAM_DEF_IDLE_SEC
                RAM_MMPROJ_CPU=$RAM_DEF_MMPROJ_CPU ;;
+            B) return ;;
         esac
     done
 }
@@ -956,104 +1063,69 @@ current_sampler_preset() {
     echo custom
 }
 
-configure_settings() {
+select_kv_type() {
+    local label="$1"
+    printf '%s\n' f32 f16 bf16 f8_e4m3 q8_0 q4_0 q4_1 iq4_nl q5_0 q5_1 \
+        | fzf --prompt="$label > "
+}
+
+configure_sampling_settings() {
+    local w_desc="\e[97m"
+    local w_res="\e[0m"
+    local val choice pv
     while true; do
-        local w_desc="\e[97m"
-        local w_res="\e[0m"
         local preset_now=$(current_sampler_preset)
         local options=$(
-            printf "%-3s %-25s %-22s %b%s%b\n" "P)" "Preset" "[$preset_now]" "$w_desc" "- one-shot: greedy / normal / xtc / mirostat / star" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "P)" "Preset" "[$preset_now]" "$w_desc" "- greedy / normal / xtc / mirostat / star" "$w_res"
             if [ "$S_MIROSTAT" == "0" ]; then
             printf "%-3s %-25s %-22s %b%s%b\n" "1)" "Temperature" "[$S_TEMP]" "$w_desc" "- Controls randomness (0 = greedy, higher = creative)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "2)" "Top-P" "[$S_TOP_P]" "$w_desc" "- Nucleus sampling (1.0 = off, lower = stricter)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "3)" "Top-K" "[$S_TOP_K]" "$w_desc" "- Limits to top K most likely tokens (0 = off)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "4)" "Min-P" "[$S_MIN_P]" "$w_desc" "- Drops tokens below fraction of top prob (0.0 = off)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "5)" "Typical" "[$S_TYPICAL]" "$w_desc" "- Locally typical sampling (1.0 = off, lower = strict)" "$w_res"
             fi
-            if [ "$S_MIROSTAT" == "0" ]; then
-        printf "%-3s %-25s %-22s %b%s%b\n" "2)" "Top-P" "[$S_TOP_P]" "$w_desc" "- Nucleus sampling (1.0 = off, lower = stricter)" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "3)" "Top-K" "[$S_TOP_K]" "$w_desc" "- Limits to top K most likely tokens (0 = off)" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "4)" "Min-P" "[$S_MIN_P]" "$w_desc" "- Drops tokens below fraction of top prob (0.0 = off)" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "5)" "Typical" "[$S_TYPICAL]" "$w_desc" "- Locally typical sampling (1.0 = off, lower = strict)" "$w_res"
-            fi
-        printf "%-3s %-25s %-22s %b%s%b\n" "6)" "Mirostat" "[$S_MIROSTAT]" "$w_desc" "- Actively maintains a target entropy (0=off, 1/2=on)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "6)" "Mirostat" "[$S_MIROSTAT]" "$w_desc" "- Actively maintains a target entropy (0=off, 1/2=on)" "$w_res"
             if [ "$S_MIROSTAT" != "0" ]; then
-        printf "%-3s %-25s %-22s %b%s%b\n" "7)" "Mirostat LR" "[$S_MIROSTAT_LR]" "$w_desc" "- Learning rate for Mirostat (default 0.1)" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "8)" "Mirostat ENT" "[$S_MIROSTAT_ENT]" "$w_desc" "- Target entropy (perplexity) for Mirostat (default 5.0)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "7)" "Mirostat LR" "[$S_MIROSTAT_LR]" "$w_desc" "- Learning rate for Mirostat (default 0.1)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "8)" "Mirostat ENT" "[$S_MIROSTAT_ENT]" "$w_desc" "- Target entropy (perplexity) for Mirostat (default 5.0)" "$w_res"
             fi
             if [ "$S_MIROSTAT" == "0" ]; then
-        printf "%-3s %-25s %-22s %b%s%b\n" "9)" "Presence Penalty" "[$S_PRESENCE]" "$w_desc" "- Penalizes based on presence (0.0 = off, higher = more)" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "10)" "Frequency Penalty" "[$S_FREQUENCY]" "$w_desc" "- Penalizes based on frequency (0.0 = off, higher = more)" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "11)" "Repeat Penalty" "[$S_PENALTY_REPEAT]" "$w_desc" "- Penalizes exact sequences (1.0 = off, higher = more)" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "12)" "Penalty Last N" "[$S_PENALTY_LAST_N]" "$w_desc" "- Number of prev tokens to consider (-1 = ctx, 0 = off)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "9)" "Presence Penalty" "[$S_PRESENCE]" "$w_desc" "- Penalizes based on presence (0.0 = off, higher = more)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "10)" "Frequency Penalty" "[$S_FREQUENCY]" "$w_desc" "- Penalizes based on frequency (0.0 = off, higher = more)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "11)" "Repeat Penalty" "[$S_PENALTY_REPEAT]" "$w_desc" "- Penalizes exact sequences (1.0 = off, higher = more)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "12)" "Penalty Last N" "[$S_PENALTY_LAST_N]" "$w_desc" "- Number of prev tokens to consider (-1 = ctx, 0 = off)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "18)" "XTC Probability" "[$S_XTC_PROB]" "$w_desc" "- Exclude Top Choices prob (0.0 = off, default; 0.2 = recommended)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "19)" "XTC Threshold" "[$S_XTC_THRESH]" "$w_desc" "- Threshold for XTC triggering (only used when XTC on)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "21)" "Dyn Temp Range" "[$S_DYNATEMP_RANGE]" "$w_desc" "- Adaptive temp: base +/- this, scaled by entropy (0 = off)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "22)" "Dyn Temp Exp" "[$S_DYNATEMP_EXP]" "$w_desc" "- Entropy curve: 1.0 linear, >1 only very uncertain steps heat up" "$w_res"
             fi
-        printf "%-3s %-25s %-22s %b%s%b\n" "13)" "Speculative Type" "[$S_SPEC_TYPE]" "$w_desc" "- Mechanism to guess future tokens (ngram, eagle)" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "14)" "Speculative Draft Max" "[$S_SPEC_N_MAX]" "$w_desc" "- Maximum tokens to guess per step" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "15)" "Speculative Draft Min" "[$S_SPEC_N_MIN]" "$w_desc" "- Minimum tokens to guess per step" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "16)" "Context Size (0=auto)" "[$S_CTX_SIZE]" "$w_desc" "- Maximum number of tokens the model can remember" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "17)" "Draft Model Path" "[$S_DRAFT_MODEL]" "$w_desc" "- External draft model file for speculation" "$w_res"
-        if [ "$S_MIROSTAT" == "0" ]; then
-        printf "%-3s %-25s %-22s %b%s%b\n" "18)" "XTC Probability" "[$S_XTC_PROB]" "$w_desc" "- Exclude Top Choices prob (0.0 = off, default; 0.2 = recommended)" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "19)" "XTC Threshold" "[$S_XTC_THRESH]" "$w_desc" "- Threshold for XTC triggering (only used when XTC on)" "$w_res"
-        fi
-        repack_state="repack"
-        [ "$RAM_NO_REPACK" = "1" ] && repack_state="no-repack"
-        printf "%-3s %-25s %-22s %b%s%b\n" "20)" "Memory / RAM" "[$repack_state,cache:${RAM_CACHE_MIB}M,ckpt:${RAM_CTXCP},idle:${RAM_IDLE_SEC}s,mmproj:$([ "$RAM_MMPROJ_CPU" = 1 ] && echo ram || echo gpu)]" "$w_desc" "- repack, prompt cache, checkpoints, idle unload, projector" "$w_res"
-        if [ "$S_MIROSTAT" == "0" ]; then
-        printf "%-3s %-25s %-22s %b%s%b\n" "21)" "Dyn Temp Range" "[$S_DYNATEMP_RANGE]" "$w_desc" "- Adaptive temp: base +/- this, scaled by entropy (0 = off)" "$w_res"
-        printf "%-3s %-25s %-22s %b%s%b\n" "22)" "Dyn Temp Exp" "[$S_DYNATEMP_EXP]" "$w_desc" "- Entropy curve: 1.0 linear, >1 only very uncertain steps heat up" "$w_res"
-        fi
-        printf "%-3s %-25s %-22s %b%s%b\n" "S)" "Save & Exit" "" "" "" ""
-        printf "%-3s %-25s %-22s %b%s%b\n" "R)" "Save & Run Model" "" "" "" ""
+            printf "%-3s %-25s %-22s %b%s%b\n" "B)" "Back" "" "" "" ""
         )
 
-        local choice=$(echo -e "$options" | fzf --ansi --prompt="Settings > " | awk '{print $1}' | tr -d ')')
-        [ -z "$choice" ] && break
+        choice=$(echo -e "$options" | fzf --ansi --prompt="Sampling > " | awk '{print $1}' | tr -d ')')
+        [ -z "$choice" ] && return
 
         case "$choice" in
-            1) read -p "Enter new Temperature (current: $S_TEMP): " val; [ -n "$val" ] && S_TEMP="$val" ;;
-            2) read -p "Enter new Top-P (current: $S_TOP_P): " val; [ -n "$val" ] && S_TOP_P="$val" ;;
-            3) read -p "Enter new Top-K (current: $S_TOP_K): " val; [ -n "$val" ] && S_TOP_K="$val" ;;
-            4) read -p "Enter new Min-P (current: $S_MIN_P): " val; [ -n "$val" ] && S_MIN_P="$val" ;;
-            5) read -p "Enter new Typical (current: $S_TYPICAL): " val; [ -n "$val" ] && S_TYPICAL="$val" ;;
-            6) 
-                local val=$(echo -e "0\n1\n2" | fzf --prompt="Mirostat > ")
-                [ -n "$val" ] && S_MIROSTAT="$val"
-                ;;
-            7) read -p "Enter new Mirostat LR (current: $S_MIROSTAT_LR): " val; [ -n "$val" ] && S_MIROSTAT_LR="$val" ;;
-            8) read -p "Enter new Mirostat ENT (current: $S_MIROSTAT_ENT): " val; [ -n "$val" ] && S_MIROSTAT_ENT="$val" ;;
-            9) read -p "Enter new Presence Penalty (current: $S_PRESENCE): " val; [ -n "$val" ] && S_PRESENCE="$val" ;;
-            10) read -p "Enter new Frequency Penalty (current: $S_FREQUENCY): " val; [ -n "$val" ] && S_FREQUENCY="$val" ;;
-            11) read -p "Enter new Repeat Penalty (current: $S_PENALTY_REPEAT): " val; [ -n "$val" ] && S_PENALTY_REPEAT="$val" ;;
-            12) read -p "Enter new Penalty Last N (current: $S_PENALTY_LAST_N): " val; [ -n "$val" ] && S_PENALTY_LAST_N="$val" ;;
-            13) 
-                local val=$(echo -e "none\ndraft-simple\ndraft-eagle3\ndraft-dflash\ndraft-dspark\ndraft-mtp\nngram-cache\nngram-simple\nngram-map-k\nngram-map-k4v\nngram-mod" | fzf --prompt="Spec Type > ")
-                [ -n "$val" ] && S_SPEC_TYPE="$val"
-                ;;
-            14) read -p "Enter new Speculative Draft Max (current: $S_SPEC_N_MAX): " val; [ -n "$val" ] && S_SPEC_N_MAX="$val" ;;
-            15) read -p "Enter new Speculative Draft Min (current: $S_SPEC_N_MIN): " val; [ -n "$val" ] && S_SPEC_N_MIN="$val" ;;
-            16) read -p "Enter new Context Size (current: $S_CTX_SIZE): " val; [ -n "$val" ] && S_CTX_SIZE="$val" ;;
-            17) 
-                local dm_src=$(echo -e "From Model List\nEnter Path\nDisable" | fzf --prompt="Draft Model Source > ")
-                if [ "$dm_src" == "From Model List" ]; then
-                    if [ ! -f "$MODEL_LIST_FILE" ]; then
-                        echo "No models in list!"
-                        sleep 1
-                    else
-                        local selected=$(cat "$MODEL_LIST_FILE" | awk -F'|' '{printf "%2d) %-20s [%s]\n", NR, $1, $3}' | fzf_with_usage draftmodels --prompt="Select Draft Model > ")
-                        if [ -n "$selected" ]; then
-                            local index=$(echo "$selected" | awk '{print $1}' | tr -d ')')
-                            IFS='|' read -r _ selected_path _ <<< "$(sed "${index}q;d" "$MODEL_LIST_FILE")"
-                            S_DRAFT_MODEL="$selected_path"
-                        fi
-                    fi
-                elif [ "$dm_src" == "Enter Path" ]; then
-                    read -e -p "Enter path to draft model file: " val
-                    [ -n "$val" ] && S_DRAFT_MODEL="$val"
-                elif [ "$dm_src" == "Disable" ]; then
-                    S_DRAFT_MODEL=""
-                fi
-                ;;
-            18) read -p "Enter new XTC Probability (current: $S_XTC_PROB): " val; [ -n "$val" ] && S_XTC_PROB="$val" ;;
-            19) read -p "Enter new XTC Threshold (current: $S_XTC_THRESH): " val; [ -n "$val" ] && S_XTC_THRESH="$val" ;;
-            P)
-                local pv=$(printf '%s\n' \
+            1) read -rp "Enter new Temperature (current: $S_TEMP): " val; [ -n "$val" ] && S_TEMP="$val" ;;
+            2) read -rp "Enter new Top-P (current: $S_TOP_P): " val; [ -n "$val" ] && S_TOP_P="$val" ;;
+            3) read -rp "Enter new Top-K (current: $S_TOP_K): " val; [ -n "$val" ] && S_TOP_K="$val" ;;
+            4) read -rp "Enter new Min-P (current: $S_MIN_P): " val; [ -n "$val" ] && S_MIN_P="$val" ;;
+            5) read -rp "Enter new Typical (current: $S_TYPICAL): " val; [ -n "$val" ] && S_TYPICAL="$val" ;;
+            6) val=$(printf '0\n1\n2\n' | fzf --prompt="Mirostat > "); [ -n "$val" ] && S_MIROSTAT="$val" ;;
+            7) read -rp "Enter new Mirostat LR (current: $S_MIROSTAT_LR): " val; [ -n "$val" ] && S_MIROSTAT_LR="$val" ;;
+            8) read -rp "Enter new Mirostat ENT (current: $S_MIROSTAT_ENT): " val; [ -n "$val" ] && S_MIROSTAT_ENT="$val" ;;
+            9) read -rp "Enter new Presence Penalty (current: $S_PRESENCE): " val; [ -n "$val" ] && S_PRESENCE="$val" ;;
+            10) read -rp "Enter new Frequency Penalty (current: $S_FREQUENCY): " val; [ -n "$val" ] && S_FREQUENCY="$val" ;;
+            11) read -rp "Enter new Repeat Penalty (current: $S_PENALTY_REPEAT): " val; [ -n "$val" ] && S_PENALTY_REPEAT="$val" ;;
+            12) read -rp "Enter new Penalty Last N (current: $S_PENALTY_LAST_N): " val; [ -n "$val" ] && S_PENALTY_LAST_N="$val" ;;
+            18) read -rp "Enter new XTC Probability (current: $S_XTC_PROB): " val; [ -n "$val" ] && S_XTC_PROB="$val" ;;
+            19) read -rp "Enter new XTC Threshold (current: $S_XTC_THRESH): " val; [ -n "$val" ] && S_XTC_THRESH="$val" ;;
+            21) read -rp "Dyn temp range (current: $S_DYNATEMP_RANGE, 0 = off, e.g. 0.4): " val
+                [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]] && S_DYNATEMP_RANGE="$val" ;;
+            22) read -rp "Dyn temp exponent (current: $S_DYNATEMP_EXP, default 1.0): " val
+                [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]] && S_DYNATEMP_EXP="$val" ;;
+            P|p)
+                pv=$(printf '%s\n' \
                         "greedy - deterministic, no reroll, never flips details" \
                         "normal - temp 1.0 / top-k 5, the old default" \
                         "xtc - temp 0.4 / top-k 40 / XTC 0.5, deepest reads (writes longer)" \
@@ -1066,94 +1138,173 @@ configure_settings() {
                     sleep 0.4
                 fi
                 ;;
-            20) configure_ram_settings ;;
-            21) read -p "Dyn temp range (current: $S_DYNATEMP_RANGE, 0 = off, e.g. 0.4): " val
-                [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]] && S_DYNATEMP_RANGE="$val" ;;
-            22) read -p "Dyn temp exponent (current: $S_DYNATEMP_EXP, default 1.0): " val
-                [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]] && S_DYNATEMP_EXP="$val" ;;
-            S) 
-                cat > "$SETTINGS_FILE" <<EOF
-S_TEMP="$S_TEMP"
-S_DYNATEMP_RANGE="$S_DYNATEMP_RANGE"
-S_DYNATEMP_EXP="$S_DYNATEMP_EXP"
-S_TOP_P="$S_TOP_P"
-S_TOP_K="$S_TOP_K"
-S_MIN_P="$S_MIN_P"
-S_XTC_PROB="$S_XTC_PROB"
-S_XTC_THRESH="$S_XTC_THRESH"
-S_TFS="$S_TFS"
-S_TYPICAL="$S_TYPICAL"
-S_MIROSTAT="$S_MIROSTAT"
-S_MIROSTAT_LR="$S_MIROSTAT_LR"
-S_MIROSTAT_ENT="$S_MIROSTAT_ENT"
-S_PRESENCE="$S_PRESENCE"
-S_FREQUENCY="$S_FREQUENCY"
-S_PENALTY_REPEAT="$S_PENALTY_REPEAT"
-S_PENALTY_LAST_N="$S_PENALTY_LAST_N"
-S_SPEC_TYPE="$S_SPEC_TYPE"
-S_SPEC_N_MAX="$S_SPEC_N_MAX"
-S_SPEC_N_MIN="$S_SPEC_N_MIN"
-S_CTX_SIZE="$S_CTX_SIZE"
-S_DRAFT_MODEL="$S_DRAFT_MODEL"
-RAM_NO_REPACK="$RAM_NO_REPACK"
-RAM_CACHE_MIB="$RAM_CACHE_MIB"
-RAM_CTXCP="$RAM_CTXCP"
-RAM_IDLE_SEC="$RAM_IDLE_SEC"
-RAM_MMPROJ_CPU="$RAM_MMPROJ_CPU"
-EOF
+            B|b) return ;;
+        esac
+    done
+}
+
+configure_spec_settings() {
+    local w_desc="\e[97m"
+    local w_res="\e[0m"
+    local val choice t dm_src selected index selected_path
+    while true; do
+        local backend_label="[on]"
+        [ "$S_SPEC_BACKEND_SAMPLING" = "0" ] && backend_label="[off]"
+        local cmoe_label="[no]"
+        [ "$S_SPEC_CMOE" = "1" ] && cmoe_label="[yes]"
+        local draft_label="${S_DRAFT_MODEL:-none}"
+        local options=$(
+            printf "%-3s %-25s %-22s %b%s%b\n" "1)" "Spec Type" "[$S_SPEC_TYPE]" "$w_desc" "- MTP / DSpark / DFlash / Eagle3 / ngram mechanism" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "2)" "Draft Model Path" "[$draft_label]" "$w_desc" "- external MTP/DSpark/Eagle/DFlash GGUF (-md); empty = built-in MTP" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "3)" "Draft n-max" "[$S_SPEC_N_MAX]" "$w_desc" "- draft tokens per step (0=server default; DSpark clamped to block size)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "4)" "Draft n-min" "[$S_SPEC_N_MIN]" "$w_desc" "- minimum drafted tokens to keep (0=default)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "5)" "Draft p-min" "[$S_SPEC_P_MIN]" "$w_desc" "- MTP early-stop / DSpark confidence cutoff (0=off)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "6)" "Draft p-split" "[$S_SPEC_P_SPLIT]" "$w_desc" "- draft split probability (default 0.10)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "7)" "Draft Sampling" "[$S_SPEC_SAMPLING]" "$w_desc" "- greedy (default) or probabilistic (DSpark/MTP/simple)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "8)" "Draft Backend Sampling" "$backend_label" "$w_desc" "- offload draft sampler to the backend" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "9)" "Draft u-batch" "[$S_SPEC_N_UBATCH]" "$w_desc" "- draft physical batch cap (0 = same as main ubatch)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "10)" "Draft Threads" "[$S_SPEC_THREADS]" "$w_desc" "- draft threads (0 = same as main)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "11)" "Draft MoE on CPU" "$cmoe_label" "$w_desc" "- keep draft MoE experts in host RAM (-cmoed)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "R)" "Reset spec defaults" "" "" "" ""
+            printf "%-3s %-25s %-22s %b%s%b\n" "B)" "Back" "" "" "" ""
+        )
+
+        choice=$(echo -e "$options" | fzf --ansi --prompt="MTP / DSpark / Speculative > " | awk '{print $1}' | tr -d ')')
+        [ -z "$choice" ] && return
+
+        case "$choice" in
+            1)
+                t=$(printf '%s\n' none draft-simple draft-eagle3 draft-dflash draft-dflash2 \
+                        draft-dspark draft-lilicorr draft-mtp ngram-cache ngram-simple \
+                        ngram-map-k ngram-map-k4v ngram-mod | fzf --prompt="Spec Type > ")
+                [ -n "$t" ] && S_SPEC_TYPE="$t"
+                ;;
+            2)
+                dm_src=$(printf '%s\n' "From Model List" "Enter Path" "Disable" | fzf --prompt="Draft Model Source > ")
+                if [ "$dm_src" == "From Model List" ]; then
+                    if [ ! -f "$MODEL_LIST_FILE" ]; then
+                        echo "No models in list!"
+                        sleep 1
+                    else
+                        selected=$(cat "$MODEL_LIST_FILE" | awk -F'|' '{printf "%2d) %-20s [%s]\n", NR, $1, $3}' | fzf_with_usage draftmodels --prompt="Select Draft Model > ")
+                        if [ -n "$selected" ]; then
+                            index=$(echo "$selected" | awk '{print $1}' | tr -d ')')
+                            IFS='|' read -r _ selected_path _ <<< "$(sed "${index}q;d" "$MODEL_LIST_FILE")"
+                            S_DRAFT_MODEL="$selected_path"
+                        fi
+                    fi
+                elif [ "$dm_src" == "Enter Path" ]; then
+                    read -e -p "Enter path to draft/MTP file: " val
+                    [ -n "$val" ] && S_DRAFT_MODEL="$val"
+                elif [ "$dm_src" == "Disable" ]; then
+                    S_DRAFT_MODEL=""
+                fi
+                ;;
+            3) read -rp "Draft n-max (current: $S_SPEC_N_MAX, 0=server default): " val
+               [[ "$val" =~ ^[0-9]+$ ]] && S_SPEC_N_MAX="$val" ;;
+            4) read -rp "Draft n-min (current: $S_SPEC_N_MIN, 0=default): " val
+               [[ "$val" =~ ^[0-9]+$ ]] && S_SPEC_N_MIN="$val" ;;
+            5) read -rp "Draft p-min (current: $S_SPEC_P_MIN, 0=off, 0..1): " val
+               [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]] && S_SPEC_P_MIN="$val" ;;
+            6) read -rp "Draft p-split (current: $S_SPEC_P_SPLIT, default 0.10): " val
+               [[ "$val" =~ ^[0-9]+([.][0-9]+)?$ ]] && S_SPEC_P_SPLIT="$val" ;;
+            7) val=$(printf '%s\n' greedy probabilistic | fzf --prompt="Draft sampling > ")
+               [ -n "$val" ] && S_SPEC_SAMPLING="$val" ;;
+            8) [ "$S_SPEC_BACKEND_SAMPLING" = "1" ] && S_SPEC_BACKEND_SAMPLING=0 || S_SPEC_BACKEND_SAMPLING=1 ;;
+            9) read -rp "Draft u-batch (current: $S_SPEC_N_UBATCH, 0=same as main): " val
+               [[ "$val" =~ ^[0-9]+$ ]] && S_SPEC_N_UBATCH="$val" ;;
+            10) read -rp "Draft threads (current: $S_SPEC_THREADS, 0=same as main): " val
+                [[ "$val" =~ ^[0-9]+$ ]] && S_SPEC_THREADS="$val" ;;
+            11) [ "$S_SPEC_CMOE" = "1" ] && S_SPEC_CMOE=0 || S_SPEC_CMOE=1 ;;
+            R|r)
+                S_SPEC_TYPE="none"; S_SPEC_N_MAX="0"; S_SPEC_N_MIN="0"
+                S_SPEC_P_MIN="0.00"; S_SPEC_P_SPLIT="0.10"
+                S_SPEC_SAMPLING="greedy"; S_SPEC_BACKEND_SAMPLING="1"
+                S_SPEC_N_UBATCH="0"; S_SPEC_THREADS="0"; S_SPEC_CMOE="0"
+                S_DRAFT_MODEL=""
+                ;;
+            B|b) return ;;
+        esac
+    done
+}
+
+configure_context_settings() {
+    local w_desc="\e[97m"
+    local w_res="\e[0m"
+    local val choice
+    while true; do
+        local options=$(
+            printf "%-3s %-25s %-22s %b%s%b\n" "1)" "Context Size" "[$S_CTX_SIZE]" "$w_desc" "- tokens (0 = model default; model line -c overrides)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "2)" "Flash Attention" "[$S_FLASH_ATTN]" "$w_desc" "- -fa on/off/auto (quantized KV usually needs on)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "3)" "Main KV K type" "[$S_CTK]" "$w_desc" "- -ctk context quantization for K (default q8_0)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "4)" "Main KV V type" "[$S_CTV]" "$w_desc" "- -ctv context quantization for V (default q8_0)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "5)" "Draft KV K type" "[$S_SPEC_CTK]" "$w_desc" "- MTP/DSpark draft context -ctkd (default q8_0)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "6)" "Draft KV V type" "[$S_SPEC_CTV]" "$w_desc" "- MTP/DSpark draft context -ctvd (default q8_0)" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "R)" "Reset context defaults" "" "" "" ""
+            printf "%-3s %-25s %-22s %b%s%b\n" "B)" "Back" "" "" "" ""
+        )
+
+        choice=$(echo -e "$options" | fzf --ansi --prompt="Context & KV Cache > " | awk '{print $1}' | tr -d ')')
+        [ -z "$choice" ] && return
+
+        case "$choice" in
+            1) read -rp "Context size (current: $S_CTX_SIZE, 0=model default): " val
+               [[ "$val" =~ ^[0-9]+$ ]] && S_CTX_SIZE="$val" ;;
+            2) val=$(printf '%s\n' on off auto | fzf --prompt="Flash attention > ")
+               [ -n "$val" ] && S_FLASH_ATTN="$val" ;;
+            3) val=$(select_kv_type "Main KV K (-ctk)"); [ -n "$val" ] && S_CTK="$val" ;;
+            4) val=$(select_kv_type "Main KV V (-ctv)"); [ -n "$val" ] && S_CTV="$val" ;;
+            5) val=$(select_kv_type "Draft KV K (-ctkd)"); [ -n "$val" ] && S_SPEC_CTK="$val" ;;
+            6) val=$(select_kv_type "Draft KV V (-ctvd)"); [ -n "$val" ] && S_SPEC_CTV="$val" ;;
+            R|r)
+                S_CTX_SIZE="0"; S_FLASH_ATTN="on"
+                S_CTK="q8_0"; S_CTV="q8_0"
+                S_SPEC_CTK="q8_0"; S_SPEC_CTV="q8_0"
+                ;;
+            B|b) return ;;
+        esac
+    done
+}
+
+configure_settings() {
+    while true; do
+        local w_desc="\e[97m"
+        local w_res="\e[0m"
+        local preset_now=$(current_sampler_preset)
+        local spec_now="${S_SPEC_TYPE:-none}"
+        [ "$S_SPEC_N_MAX" != "0" ] && spec_now+=":n=$S_SPEC_N_MAX"
+        [ -n "$S_DRAFT_MODEL" ] && [ "$S_DRAFT_MODEL" != '""' ] && spec_now+=",draft"
+        [ "$S_SPEC_P_MIN" != "0.00" ] && [ "$S_SPEC_P_MIN" != "0" ] && [ "$S_SPEC_P_MIN" != "0.0" ] && spec_now+=",pmin=$S_SPEC_P_MIN"
+        local ctx_now="ctx:$S_CTX_SIZE,fa:$S_FLASH_ATTN,kv:$S_CTK/$S_CTV,dkv:$S_SPEC_CTK/$S_SPEC_CTV"
+        local repack_state="repack"
+        [ "$RAM_NO_REPACK" = "1" ] && repack_state="no-repack"
+        local ram_now="$repack_state,cache:${RAM_CACHE_MIB}M,ckpt:${RAM_CTXCP},idle:${RAM_IDLE_SEC}s,mmproj:$([ "$RAM_MMPROJ_CPU" = 1 ] && echo ram || echo gpu)"
+        local options=$(
+            printf "%-3s %-25s %-30s %b%s%b\n" "1)" "Sampling" "[$preset_now]" "$w_desc" "- temp, top-p/k, min-p, typical, XTC, mirostat, dyn temp, penalties" "$w_res"
+            printf "%-3s %-25s %-30s %b%s%b\n" "2)" "MTP / DSpark / Speculative" "[$spec_now]" "$w_desc" "- spec type, draft model, n-max/min/p-min, sampling, ubatch, threads" "$w_res"
+            printf "%-3s %-25s %-30s %b%s%b\n" "3)" "Context & KV Cache" "[$ctx_now]" "$w_desc" "- context size, flash attn, main + MTP/DSpark KV quantization" "$w_res"
+            printf "%-3s %-25s %-30s %b%s%b\n" "4)" "Memory / RAM" "[$ram_now]" "$w_desc" "- repack, prompt cache, checkpoints, idle unload, projector" "$w_res"
+            printf "%-3s %-25s %-30s %b%s%b\n" "S)" "Save & Exit" "" "" "" ""
+            printf "%-3s %-25s %-30s %b%s%b\n" "R)" "Save & Run Model" "" "" "" ""
+        )
+
+        local choice=$(echo -e "$options" | fzf --ansi --prompt="Settings > " | awk '{print $1}' | tr -d ')')
+        [ -z "$choice" ] && break
+
+        case "$choice" in
+            1) configure_sampling_settings ;;
+            2) configure_spec_settings ;;
+            3) configure_context_settings ;;
+            4) configure_ram_settings ;;
+            S|s)
+                save_settings
                 echo "Settings saved to $SETTINGS_FILE"
                 break
                 ;;
-            R)
-                cat > "$SETTINGS_FILE" <<EOF
-S_TEMP="$S_TEMP"
-S_DYNATEMP_RANGE="$S_DYNATEMP_RANGE"
-S_DYNATEMP_EXP="$S_DYNATEMP_EXP"
-S_TOP_P="$S_TOP_P"
-S_TOP_K="$S_TOP_K"
-S_MIN_P="$S_MIN_P"
-S_XTC_PROB="$S_XTC_PROB"
-S_XTC_THRESH="$S_XTC_THRESH"
-S_TFS="$S_TFS"
-S_TYPICAL="$S_TYPICAL"
-S_MIROSTAT="$S_MIROSTAT"
-S_MIROSTAT_LR="$S_MIROSTAT_LR"
-S_MIROSTAT_ENT="$S_MIROSTAT_ENT"
-S_PRESENCE="$S_PRESENCE"
-S_FREQUENCY="$S_FREQUENCY"
-S_PENALTY_REPEAT="$S_PENALTY_REPEAT"
-S_PENALTY_LAST_N="$S_PENALTY_LAST_N"
-S_SPEC_TYPE="$S_SPEC_TYPE"
-S_SPEC_N_MAX="$S_SPEC_N_MAX"
-S_SPEC_N_MIN="$S_SPEC_N_MIN"
-S_CTX_SIZE="$S_CTX_SIZE"
-S_DRAFT_MODEL="$S_DRAFT_MODEL"
-RAM_NO_REPACK="$RAM_NO_REPACK"
-RAM_CACHE_MIB="$RAM_CACHE_MIB"
-RAM_CTXCP="$RAM_CTXCP"
-RAM_IDLE_SEC="$RAM_IDLE_SEC"
-RAM_MMPROJ_CPU="$RAM_MMPROJ_CPU"
-EOF
+            R|r)
+                save_settings
                 echo "Settings saved. Launching model picker..."
-                # Rebuild LLM_DEFAULTS dynamically before running
-                if [ "$S_MIROSTAT" != "0" ]; then
-                    LLM_DEFAULTS="--temp 1.0 "
-                else
-                    LLM_DEFAULTS="--temp $S_TEMP "
-                fi
-                LLM_DEFAULTS+="--top-p $S_TOP_P --top-k $S_TOP_K --min-p $S_MIN_P "
-                [ -n "$S_XTC_PROB" ] && [ "$S_XTC_PROB" != "0.0" ] && [ "$S_XTC_PROB" != "0" ] && LLM_DEFAULTS+="--xtc-probability $S_XTC_PROB --xtc-threshold $S_XTC_THRESH "
-                LLM_DEFAULTS+="$(build_dynatemp_args)"
-                LLM_DEFAULTS+="--typical $S_TYPICAL --mirostat $S_MIROSTAT --mirostat-lr $S_MIROSTAT_LR --mirostat-ent $S_MIROSTAT_ENT "
-                LLM_DEFAULTS+="--presence-penalty $S_PRESENCE --frequency-penalty $S_FREQUENCY --repeat-penalty $S_PENALTY_REPEAT --repeat-last-n $S_PENALTY_LAST_N "
-                [ "$S_SPEC_TYPE" != "none" ] && LLM_DEFAULTS+="$(build_spec_args)"
-                if [ "$S_CTX_SIZE" != "0" ] && [ -n "$S_CTX_SIZE" ]; then
-                    LLM_DEFAULTS+="-c $S_CTX_SIZE "
-                fi
-                if [ -n "$S_DRAFT_MODEL" ] && [ "$S_DRAFT_MODEL" != '""' ]; then
-                    LLM_DEFAULTS+="-md $S_DRAFT_MODEL "
-                fi
-                # re-apply the backend args (LLM_DEFAULTS just changed)
+                build_llm_defaults
                 set_backend_defaults
                 run_model
                 break
@@ -2467,7 +2618,7 @@ run_model() {
     esac
     # user override wins (llama-server last-wins)
 
-    # Projector placement (llm -s > 20) Memory / RAM > Projector in RAM): mtmd weights default
+    # Projector placement (llm -s > 4) Memory / RAM > 5) Projector in RAM): mtmd weights default
     # to host RAM, so their VRAM goes to the MoE cache / KV instead. Appended last, but
     # mmproj_cpu_flag() already yields to any explicit -mmdev/--mmproj-offload.
     local _mmflag; _mmflag=$(mmproj_cpu_flag "$final_args")
@@ -2793,6 +2944,583 @@ PY
 }
 
 # =============================================================================
+# MTP tuning (mainline): attach an external MTP draft and tune its draft budget
+# =============================================================================
+# `llm --mtp` asks for the MTP GGUF, offers the same keep/move choice as the
+# model scanner, picks a target model, then runs an adaptive benchmark sequence:
+#   baseline (MTP off) -> n-max 3,2,4 -> walk upward to 5/6/8 if 4 still wins
+#   -> p-min 0.3/0.5/0.7 at the best n-max. Each candidate is a fresh
+#   llama-server (the projector is skipped: it does not affect text decoding)
+#   measured with a fixed prompt/seed, output length and /completion timings.
+# The winning `-md ... --spec-type draft-mtp --spec-draft-n-max N` (plus p-min
+# when it helps) is offered for writing into the model line, replacing any old
+# spec/draft flags while keeping every other field untouched.
+
+# Drop an existing MTP/draft selection (and its tuning knobs) from a model line.
+strip_mtp_flags() {
+    printf '%s' "$1" \
+        | sed -E '
+            s/(^|[[:space:]])(-md|--model-draft|--spec-draft-model)(=|[[:space:]]+)[^[:space:]]+/\1/g;
+            s/(^|[[:space:]])--spec-type(=|[[:space:]]+)[^[:space:]]+/\1/g;
+            s/(^|[[:space:]])(--spec-draft-n-max|--spec-draft-n-min|--spec-draft-p-min|--draft-p-min)(=|[[:space:]]+)[^[:space:]]+/\1/g;
+            s/(^|[[:space:]])(--spec-draft-sampling)(=|[[:space:]]+)[^[:space:]]+/\1/g;
+            s/(^|[[:space:]])(--no-spec-draft-backend-sampling)([[:space:]]+|$)/\1 /g;
+            s/(^|[[:space:]])(--spec-draft-backend-sampling)(=|[[:space:]]+)[^[:space:]]+/\1/g;
+            s/(^|[[:space:]])(--spec-draft-backend-sampling)([[:space:]]+|$)/\1 /g;
+        ' | tr -s ' ' | sed -E 's/^ +//; s/ +$//'
+}
+
+# Tuning servers skip the multimodal projector: it costs load time/memory and
+# has no effect on text MTP acceptance. --ple/--shard is a model shard, keep it.
+strip_mmproj_args() {
+    printf '%s' "$1" \
+        | sed -E '
+            s/(^|[[:space:]])(--mmproj|-mm|--mmproj-url|-mmu)(=|[[:space:]]+)[^[:space:]]+/\1/g;
+            s/(^|[[:space:]])(-mmdev|--mmproj-device)(=|[[:space:]]+)[^[:space:]]+/\1/g;
+        ' | tr -s ' ' | sed -E 's/^ +//; s/ +$//'
+}
+
+mtp_float_gt() { awk -v a="$1" -v b="${2:-0}" 'BEGIN { exit !(a > b) }'; }
+
+mtp_free_port() {
+    python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+# One fresh llama-server + HTTP /completion benchmark for a candidate.
+# Reads tune_mtp's locals by bash dynamic scoping (mtp_server_bin, selected_path,
+# mtp_base_flags, mtp_file, mtp_tune_*, mtp_workdir). Prints:
+#   <tok/s> <accept %> <draft_n> <draft_accepted>
+mtp_bench_candidate() {
+    local nmax="$1" pmin="${2:-0.0}" sampling="${3:-greedy}" backend="${4:-1}"
+    local port log pid ready=0 i out rc
+    local -a cmd=() extra=() pin=()
+    port=$(mtp_free_port) || { echo "[LLM] Error: could not allocate a port" >&2; return 1; }
+    log="$mtp_workdir/nmax${nmax}_pmin${pmin}_${sampling}_bk${backend}.log"
+
+    cmd=("$mtp_server_bin" -m "$selected_path")
+    read -r -a extra <<< "$mtp_base_flags"
+    cmd+=("${extra[@]}")
+    cmd+=(-c "$mtp_tune_ctx" -np 1 --host 127.0.0.1 --port "$port")
+    if [ "$nmax" != "0" ]; then
+        cmd+=(-md "$mtp_file" --spec-type draft-mtp --spec-draft-n-max "$nmax")
+        [ "$pmin" != "0" ] && [ "$pmin" != "0.0" ] && cmd+=(--spec-draft-p-min "$pmin")
+        cmd+=(--spec-draft-sampling "$sampling")
+        if [ "$backend" = "0" ]; then
+            cmd+=(--no-spec-draft-backend-sampling)
+        else
+            cmd+=(--spec-draft-backend-sampling)
+        fi
+    fi
+
+    if command -v taskset >/dev/null 2>&1 && [ -n "$PIN_CPUS" ]; then
+        pin=(taskset -c "$PIN_CPUS")
+    fi
+    "${pin[@]}" "${cmd[@]}" >"$log" 2>&1 &
+    pid=$!
+    llama_pid=$pid
+
+    for ((i = 0; i < 600; i++)); do
+        if curl -s -m 2 "http://127.0.0.1:$port/health" | grep -q '"status":"ok"'; then
+            ready=1; break
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+    done
+
+    if [ "$ready" != "1" ]; then
+        echo "[LLM] Error: tuning server failed to start (n-max=$nmax p-min=$pmin sampling=$sampling backend=$backend)." >&2
+        tail -n 15 "$log" >&2 2>/dev/null
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        llama_pid=""
+        return 1
+    fi
+
+    out=$(python3 - "$port" "$mtp_tune_tokens" "$mtp_tune_reps" 2>"$log.bench" <<'PY'
+import json
+import statistics
+import sys
+import urllib.request
+
+port, tokens, reps = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+url = f"http://127.0.0.1:{port}/completion"
+# Three fixed, different workloads: explanation+code, prose/dialogue, arithmetic/summary.
+# Same seeds every run so candidates see the same token streams and acceptance stats.
+PROMPTS = [
+    (
+        "Explain how speculative decoding accelerates local language model inference. "
+        "Then show a short Python function that reverses a singly linked list, with a small test."
+    ),
+    (
+        "Write a short scene in a lighthouse keeper's journal: a storm is coming, "
+        "the lamp is failing, and a ship appears on the horizon. Keep it vivid and grounded."
+    ),
+    (
+        "A small bakery sells 3 loaves for $7.50 and 5 loaves for $11.00. "
+        "Compare the unit prices and explain which deal is better, then give a short summary table."
+    ),
+]
+
+def call(prompt, n_predict, seed):
+    payload = {
+        "prompt": prompt,
+        "n_predict": n_predict,
+        "seed": seed,
+        "ignore_eos": True,
+        "cache_prompt": False,
+        "stream": False,
+    }
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=900) as resp:
+        data = json.load(resp)
+    if data.get("error"):
+        raise RuntimeError(data["error"])
+    return data.get("timings") or {}
+
+# warm page cache / lazy weights and the model's compute buffers before measuring
+call(PROMPTS[0], max(32, tokens // 2), 1000)
+tps_list, drafts, accepted = [], 0, 0
+for pi, prompt in enumerate(PROMPTS):
+    for rep in range(max(1, reps)):
+        t = call(prompt, tokens, 1000 + pi * 100 + rep)
+        tps_list.append(float(t.get("predicted_per_second") or 0.0))
+        drafts += int(t.get("draft_n") or 0)
+        accepted += int(t.get("draft_n_accepted") or 0)
+if not tps_list:
+    raise SystemExit("no benchmark results")
+tps = statistics.median(tps_list)
+acc = (accepted / drafts * 100.0) if drafts else 0.0
+print(f"{tps:.3f} {acc:.1f} {drafts} {accepted}")
+PY
+)
+    rc=$?
+
+    kill "$pid" 2>/dev/null || true
+    for ((i = 0; i < 25; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    kill -9 "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    llama_pid=""
+
+    if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+        echo "[LLM] Error: benchmark request failed (n-max=$nmax p-min=$pmin sampling=$sampling backend=$backend)." >&2
+        tail -n 10 "$log.bench" >&2 2>/dev/null
+        tail -n 10 "$log" >&2 2>/dev/null
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+tune_mtp() {
+    local query="" dry=0 mtp_file="" mtp_tune_tokens=192 mtp_tune_reps=2
+    local mtp_tune_ctx=8192 mtp_tune_pmin=1 mtp_tune_max_n=8
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run)
+                dry=1; shift ;;
+            --file|--path)
+                [ -n "${2:-}" ] || { echo "[LLM] $1 needs a path" >&2; return 1; }
+                mtp_file="$2"; shift 2 ;;
+            --file=*|--path=*)
+                mtp_file="${1#*=}"; shift ;;
+            --tokens)
+                [ -n "${2:-}" ] || { echo "[LLM] --tokens needs a value" >&2; return 1; }
+                mtp_tune_tokens="$2"; shift 2 ;;
+            --tokens=*) mtp_tune_tokens="${1#*=}"; shift ;;
+            --reps)
+                [ -n "${2:-}" ] || { echo "[LLM] --reps needs a value" >&2; return 1; }
+                mtp_tune_reps="$2"; shift 2 ;;
+            --reps=*) mtp_tune_reps="${1#*=}"; shift ;;
+            --ctx)
+                [ -n "${2:-}" ] || { echo "[LLM] --ctx needs a value" >&2; return 1; }
+                mtp_tune_ctx="$2"; shift 2 ;;
+            --ctx=*) mtp_tune_ctx="${1#*=}"; shift ;;
+            --max-nmax)
+                [ -n "${2:-}" ] || { echo "[LLM] --max-nmax needs a value" >&2; return 1; }
+                mtp_tune_max_n="$2"; shift 2 ;;
+            --max-nmax=*) mtp_tune_max_n="${1#*=}"; shift ;;
+            --no-pmin) mtp_tune_pmin=0; shift ;;
+            --) shift ;;
+            -*) echo "[LLM] Unknown --mtp option: $1 (try: llm -h)" >&2; return 1 ;;
+            *)
+                if [ -z "$query" ]; then query="$1"; shift
+                else echo "[LLM] Unexpected argument: $1" >&2; return 1; fi ;;
+        esac
+    done
+    case "$mtp_tune_tokens:${mtp_tune_reps}:${mtp_tune_ctx}:${mtp_tune_max_n}" in
+        *[!0-9:]*) echo "[LLM] --tokens/--reps/--ctx/--max-nmax must be positive integers" >&2; return 1 ;;
+    esac
+    [ "$mtp_tune_tokens" -gt 0 ] && [ "$mtp_tune_reps" -gt 0 ] && [ "$mtp_tune_ctx" -gt 0 ] \
+        && [ "$mtp_tune_max_n" -gt 0 ] \
+        || { echo "[LLM] --tokens/--reps/--ctx/--max-nmax must be positive integers" >&2; return 1; }
+
+    if is_ik_backend; then
+        echo "[LLM] --mtp tuning needs the mainline backend: the MTP draft flags and"
+        echo "[LLM] --spec-type draft-mtp are translated only for launch on ik."
+        echo "[LLM] Switch with 'llm -b', then re-run 'llm --mtp'."
+        return 1
+    fi
+    local mtp_server_bin="$LLAMA_DIR/build/bin/llama-server"
+    if [ ! -x "$mtp_server_bin" ]; then
+        echo "[LLM] Error: llama-server not compiled ($mtp_server_bin). Build with 'llm -c'." >&2
+        return 1
+    fi
+    if ! "$mtp_server_bin" --help 2>&1 | grep -q -- '--spec-draft-n-max'; then
+        echo "[LLM] Error: $mtp_server_bin does not know --spec-draft-n-max." >&2
+        echo "[LLM] Rebuild the backend ('llm -u')." >&2
+        return 1
+    fi
+    command -v python3 >/dev/null 2>&1 || { echo "[LLM] Error: python3 not found in PATH." >&2; return 1; }
+    command -v curl >/dev/null 2>&1 || { echo "[LLM] Error: curl not found in PATH." >&2; return 1; }
+    [ -f "$MODEL_LIST_FILE" ] || { echo "[LLM] No models! Add some with 'llm -sm'." >&2; return 1; }
+
+    # 1) MTP file path (prompt unless --file/--path was given)
+    if [ -z "$mtp_file" ]; then
+        if [ ! -t 0 ]; then
+            echo "[LLM] No MTP file given and stdin is not a terminal." >&2
+            echo "[LLM] Pass --file <path> or run 'llm --mtp' interactively." >&2
+            return 1
+        fi
+        while :; do
+            read -e -p "[LLM] Path to MTP file: " mtp_file || return 1
+            mtp_file="${mtp_file%\"}"; mtp_file="${mtp_file#\"}"
+            mtp_file="${mtp_file/#\~/$HOME}"
+            [ -z "$mtp_file" ] && { echo "[LLM] Cancelled."; return 0; }
+            [ -f "$mtp_file" ] && break
+            echo "[LLM] File not found: $mtp_file"
+        done
+    fi
+    mtp_file="${mtp_file/#\~/$HOME}"
+    [ -f "$mtp_file" ] || { echo "[LLM] Error: MTP file not found: $mtp_file" >&2; return 1; }
+    mtp_file=$(readlink -f "$mtp_file")
+
+    # 2) Same keep/move choice as the model scanner
+    local mtp_action
+    if ! read -rp "[LLM] Action for MTP file: [M]ove to storage, [K]eep in place? [M/k] " mtp_action; then
+        printf '\n[LLM] Cancelled.\n'
+        return 1
+    fi
+    mtp_action="${mtp_action:-M}"
+    case "$mtp_action" in
+        [Mm]*)
+            local mtp_dest="$modelstorage/$(basename "$mtp_file")"
+            if [[ "$mtp_file" == "$modelstorage/"* ]]; then
+                echo "[LLM] MTP file is already in model storage: $mtp_file"
+            else
+                mkdir -p "$modelstorage"
+                if [ "$dry" = 1 ]; then
+                    echo "[LLM] Would move MTP file to: $mtp_dest"
+                else
+                    if [ -e "$mtp_dest" ] && [ "$mtp_file" != "$(readlink -f "$mtp_dest" 2>/dev/null)" ]; then
+                        local overw
+                        read -rp "[LLM] $mtp_dest exists. Overwrite? [y/N] " overw
+                        [[ "${overw:-N}" =~ ^[Yy]$ ]] || { echo "[LLM] Cancelled."; return 1; }
+                    fi
+                    mv -- "$mtp_file" "$modelstorage/" || return 1
+                    echo "[LLM] Moved MTP file to storage: $mtp_dest"
+                fi
+                mtp_file="$mtp_dest"
+            fi
+            ;;
+        [Kk]*)
+            echo "[LLM] Keeping MTP file in place: $mtp_file"
+            ;;
+        *)
+            echo "[LLM] Cancelled (expected M or K)."
+            return 1
+            ;;
+    esac
+
+    # 3) Model picker (same rows/usage sort as run_model / --tune)
+    local rows pick="" index selected_alias selected_path selected_custom
+    local -a hits=()
+    rows=$(awk -F'|' '{printf "%2d) %-20s [%s]\n", NR, $1, $3}' "$MODEL_LIST_FILE")
+    if [ -n "$query" ]; then
+        mapfile -t hits < <(awk -F'|' -v q="$query" 'index($1, q) {printf "%2d) %-20s [%s]\n", NR, $1, $3}' "$MODEL_LIST_FILE")
+        if [ "${#hits[@]}" -eq 1 ]; then
+            pick="${hits[0]}"
+        elif [ "${#hits[@]}" -eq 0 ]; then
+            echo "[LLM] No model matches '$query'. Run 'llm --mtp' to list the models." >&2
+            return 1
+        fi
+    fi
+    if [ -z "$pick" ]; then
+        if [ ! -t 0 ]; then
+            echo "[LLM] Model selection needs a terminal (or a unique model alias)." >&2
+            echo "[LLM] Usage: llm --mtp <model-alias> [--file <mtp.gguf>]" >&2
+            return 1
+        fi
+        local -a fzf_args=(--prompt="MTP tune model > ")
+        [ -n "$query" ] && fzf_args+=(--query "$query")
+        pick=$(printf '%s\n' "$rows" | fzf_with_usage models "${fzf_args[@]}")
+    fi
+    [ -z "$pick" ] && return 0
+    index=$(printf '%s' "$pick" | awk '{print $1}' | tr -d ')')
+    [ -n "$index" ] || { echo "[LLM] Could not parse the selected row: $pick" >&2; return 1; }
+    IFS='|' read -r selected_alias selected_path selected_custom <<< "$(sed "${index}q;d" "$MODEL_LIST_FILE")"
+    [ -f "$selected_path" ] || { echo "[LLM] Error: model file is missing: $selected_path" >&2; return 1; }
+
+    build_ram_args
+    # Strip spec/MTP flags from both defaults and the model line: the tuner owns
+    # --spec-type/-md/n-max/n-min/p-min and baseline must really be MTP-off.
+    # Draft KV/sampling/thread knobs from `-s` stay, so we tune the launch we use.
+    local mtp_base_flags
+    mtp_base_flags="$(strip_mtp_flags "$DEFAULT_MODEL_ARGS") $PROFILE_ARGS $(strip_mmproj_args "$(strip_mtp_flags "$selected_custom")")"
+    local safe_alias; safe_alias=$(printf '%s' "$selected_alias" | tr -dc 'a-zA-Z0-9_-')
+    local mtp_workdir="$BASE_DIR/cache/mtp-tune/${safe_alias:-model}"
+    mkdir -p "$mtp_workdir"
+
+    echo "[LLM] Smart MTP tuning for: $selected_alias"
+    echo "[LLM] MTP file: $mtp_file ($(human_size "$(file_size "$mtp_file")"))"
+    echo "[LLM] Model: $selected_path"
+    echo "[LLM] Sampling: preset=$(current_sampler_preset) temp=$S_TEMP top-p=$S_TOP_P top-k=$S_TOP_K min-p=$S_MIN_P dyn=$S_DYNATEMP_RANGE/$S_DYNATEMP_EXP mirostat=$S_MIROSTAT (requests only override seed/n_predict/ignore_eos/cache_prompt)"
+    echo "[LLM] KV: main $S_CTK/$S_CTV, draft $S_SPEC_CTK/$S_SPEC_CTV"
+    echo "[LLM] Bench: ${mtp_tune_reps} reps x ${mtp_tune_tokens} tokens x 3 prompts per candidate, ctx $mtp_tune_ctx (projector skipped)"
+    echo "[LLM] Logs: $mtp_workdir"
+
+    if [ "$dry" = 1 ]; then
+        echo "[LLM] Base server: $mtp_server_bin -m $selected_path $mtp_base_flags -c $mtp_tune_ctx -np 1"
+        echo "[LLM] Sequence: baseline (MTP off) -> compare greedy/probabilistic sampling at n=1 -> full n-max sweep 1..$mtp_tune_max_n -> p-min 0.25/0.5/0.75 + refine (greedy) -> n-max neighbours -> draft backend-sampling on/off"
+        echo "[LLM] MTP flags per candidate: -md $mtp_file --spec-type draft-mtp --spec-draft-n-max N --spec-draft-sampling greedy|probabilistic [--spec-draft-p-min P] [--[no-]spec-draft-backend-sampling]"
+        echo "[LLM] Would print baseline vs MTP tok/s and speedup, then offer to save the winner into $MODEL_LIST_FILE."
+        return 0
+    fi
+
+    local base_tps=""
+    local -A mtp_tps=() mtp_acc=() mtp_hit=()
+    measure() {
+        local nmax="$1" pmin="${2:-0.0}" sampling="${3:-greedy}" backend="${4:-1}"
+        local key="${nmax}|${pmin}|${sampling}|${backend}"
+        [ -n "${mtp_hit[$key]:-}" ] && return 0
+        local out tps acc drafts accepted sp=""
+        if [ "$nmax" = "0" ]; then
+            echo "[LLM] Measuring baseline (MTP off)..."
+        else
+            echo "[LLM] Measuring n-max=$nmax p-min=$pmin sampling=$sampling backend=$backend..."
+        fi
+        out=$(mtp_bench_candidate "$nmax" "$pmin" "$sampling" "$backend") || return 1
+        read -r tps acc drafts accepted <<< "$out"
+        mtp_tps[$key]="$tps"
+        mtp_acc[$key]="$acc"
+        mtp_hit[$key]=1
+        if [ "$nmax" = "0" ]; then
+            echo "[LLM]   baseline (MTP off): ${tps} tok/s"
+        else
+            if [ -n "$base_tps" ]; then
+                sp=$(awk -v b="$base_tps" -v t="$tps" 'BEGIN { if (b > 0) printf ", speedup %.2fx", t / b }')
+            fi
+            echo "[LLM]   n-max=$nmax p-min=$pmin sampling=$sampling backend=$backend: ${tps} tok/s, accept ${acc}% (${accepted}/${drafts})${sp}"
+        fi
+    }
+
+    measure 0 0.0 greedy 1 || { echo "[LLM] Error: could not benchmark the model without MTP." >&2; return 1; }
+    base_tps="${mtp_tps["0|0.0|greedy|1"]}"
+
+    # Draft sampling mode affects acceptance a lot at non-greedy temperatures
+    # (probabilistic matches the target request distribution; greedy is better
+    # for temp 0). At effective request temp <= 0 the server disables rejection,
+    # so probabilistic and greedy draft sampling are identical: skip the compare.
+    local eff_temp="$S_TEMP"
+    [ "$S_MIROSTAT" != "0" ] && eff_temp="1.0"
+    local sweep_sampling="greedy"
+    if awk -v t="$eff_temp" 'BEGIN { exit !(t > 0) }'; then
+        echo "[LLM] Comparing draft sampling modes at n-max=1 (request temp=$eff_temp)..."
+        measure 1 0.0 greedy 1 || {
+            echo "[LLM] Error: MTP draft failed to start with the target model."
+            echo "[LLM] Check the MTP file matches the model and see logs in: $mtp_workdir"
+            return 1
+        }
+        measure 1 0.0 probabilistic 1 || true
+        if [ -n "${mtp_hit["1|0.0|probabilistic|1"]:-}" ] && \
+           mtp_float_gt "${mtp_tps["1|0.0|probabilistic|1"]}" "${mtp_tps["1|0.0|greedy|1"]}"; then
+            sweep_sampling="probabilistic"
+        fi
+    else
+        echo "[LLM] Request temp <= 0 (greedy): probabilistic draft sampling is identical to greedy; skipping compare."
+        measure 1 0.0 greedy 1 || {
+            echo "[LLM] Error: MTP draft failed to start with the target model."
+            echo "[LLM] Check the MTP file matches the model and see logs in: $mtp_workdir"
+            return 1
+        }
+    fi
+    echo "[LLM] Sampling mode for sweep: $sweep_sampling"
+
+    # Full n-max sweep at p-min=0: no hill-climb early stop, so a noisy early point
+    # cannot hide the real optimum. Each point is medianed over 3 prompts x reps.
+    echo "[LLM] Sweeping n-max 1..$mtp_tune_max_n at p-min=0, sampling=$sweep_sampling..."
+    local cand k
+    for ((cand = 1; cand <= mtp_tune_max_n; cand++)); do
+        if ! measure "$cand" 0.0 "$sweep_sampling" 1; then
+            if [ "$cand" -eq 1 ]; then
+                echo "[LLM] Error: MTP draft failed to start with the target model."
+                echo "[LLM] Check the MTP file matches the model and see logs in: $mtp_workdir"
+                return 1
+            fi
+            echo "[LLM] Warning: n-max=$cand failed; stopping the sweep there."
+            break
+        fi
+    done
+
+    local best_n="" best_p="0.0" best_samp="$sweep_sampling" best_backend="1" best_key="" best_tps=""
+    for ((cand = 1; cand <= mtp_tune_max_n; cand++)); do
+        k="${cand}|0.0|${sweep_sampling}|1"
+        [ -n "${mtp_hit[$k]:-}" ] || continue
+        if [ -z "$best_n" ] || mtp_float_gt "${mtp_tps[$k]}" "$best_tps"; then
+            best_n=$cand; best_p="0.0"; best_samp="$sweep_sampling"; best_key=$k; best_tps="${mtp_tps[$k]}"
+        fi
+    done
+    [ -n "$best_n" ] || { echo "[LLM] Error: no working MTP candidate." >&2; return 1; }
+
+    # If the winner sits on the sweep boundary, keep extending until it stops improving.
+    # Usually not needed (single MTP heads peak at 1-4), but avoids a truncated search.
+    if [ "$best_n" = "$mtp_tune_max_n" ]; then
+        echo "[LLM] Best n-max hit the boundary ($mtp_tune_max_n); extending..."
+        while [ "$best_n" = "$mtp_tune_max_n" ] && [ "$mtp_tune_max_n" -lt 32 ]; do
+            mtp_tune_max_n=$((mtp_tune_max_n + 1))
+            if ! measure "$mtp_tune_max_n" 0.0 "$sweep_sampling" 1; then
+                echo "[LLM] Warning: n-max=$mtp_tune_max_n failed; stopping extension."
+                break
+            fi
+            k="${mtp_tune_max_n}|0.0|${sweep_sampling}|1"
+            if mtp_float_gt "${mtp_tps[$k]}" "$best_tps"; then
+                best_n=$mtp_tune_max_n; best_p="0.0"; best_samp="$sweep_sampling"; best_key=$k; best_tps="${mtp_tps[$k]}"
+            else
+                break
+            fi
+        done
+    fi
+
+    # Re-check the other sampling mode at the winning n-max (interaction guard).
+    # Skipped at effective temp <= 0 where both modes are identical.
+    if awk -v t="$eff_temp" 'BEGIN { exit !(t > 0) }'; then
+        local other_samp="greedy"
+        [ "$best_samp" = "greedy" ] && other_samp="probabilistic"
+        k="${best_n}|0.0|${other_samp}|1"
+        if [ -z "${mtp_hit[$k]:-}" ]; then
+            echo "[LLM] Checking $other_samp sampling at n-max=$best_n..."
+            measure "$best_n" 0.0 "$other_samp" 1 || true
+        fi
+        if [ -n "${mtp_hit[$k]:-}" ] && mtp_float_gt "${mtp_tps[$k]}" "$best_tps"; then
+            best_samp="$other_samp"; best_p="0.0"; best_key=$k; best_tps="${mtp_tps[$k]}"
+        fi
+    fi
+
+    if [ "$mtp_tune_pmin" = 1 ] && [ "$best_n" -gt 1 ]; then
+        if [ "$best_samp" = "greedy" ]; then
+            echo "[LLM] Adaptive p-min sweep at n-max=$best_n..."
+            local p p2 lo hi
+            for p in 0.25 0.5 0.75; do
+                if measure "$best_n" "$p" "$best_samp" 1; then
+                    k="${best_n}|${p}|${best_samp}|1"
+                    if mtp_float_gt "${mtp_tps[$k]}" "$best_tps"; then
+                        best_p="$p"; best_key=$k; best_tps="${mtp_tps[$k]}"
+                    fi
+                fi
+            done
+            if [ "$best_p" != "0.0" ]; then
+                lo=$(awk -v v="$best_p" 'BEGIN { v -= 0.125; if (v < 0.05) v = 0.05; printf "%.3f", v }')
+                hi=$(awk -v v="$best_p" 'BEGIN { v += 0.125; if (v > 0.95) v = 0.95; printf "%.3f", v }')
+                for p2 in "$lo" "$hi"; do
+                    if measure "$best_n" "$p2" "$best_samp" 1; then
+                        k="${best_n}|${p2}|${best_samp}|1"
+                        if mtp_float_gt "${mtp_tps[$k]}" "$best_tps"; then
+                            best_p="$p2"; best_key=$k; best_tps="${mtp_tps[$k]}"
+                        fi
+                    fi
+                done
+            fi
+            if [ "$best_p" != "0.0" ]; then
+                echo "[LLM] Checking n-max neighbours at p-min=$best_p..."
+                local step improved
+                while true; do
+                    improved=0
+                    for step in -1 1; do
+                        cand=$((best_n + step))
+                        [ "$cand" -ge 1 ] && [ "$cand" -le "$mtp_tune_max_n" ] || continue
+                        k="${cand}|${best_p}|${best_samp}|1"
+                        if [ -z "${mtp_hit[$k]:-}" ]; then
+                            measure "$cand" "$best_p" "$best_samp" 1 || continue
+                        fi
+                        if mtp_float_gt "${mtp_tps[$k]}" "$best_tps"; then
+                            best_n=$cand; best_key=$k; best_tps="${mtp_tps[$k]}"; improved=1
+                            break
+                        fi
+                    done
+                    [ "$improved" = "1" ] || break
+                done
+            fi
+        else
+            echo "[LLM] Draft sampling is probabilistic; skipping p-min sweep (p-min truncates sampled drafts)."
+        fi
+    elif [ "$best_n" -eq 1 ]; then
+        echo "[LLM] n-max=1 drafts a single token already; skipping the p-min sweep."
+    fi
+
+    # Draft sampler can run on the backend (default) or CPU; compare both at winner.
+    echo "[LLM] Comparing draft backend sampling at winner..."
+    k="${best_n}|${best_p}|${best_samp}|0"
+    if measure "$best_n" "$best_p" "$best_samp" 0; then
+        if mtp_float_gt "${mtp_tps[$k]}" "$best_tps"; then
+            best_backend="0"; best_key=$k; best_tps="${mtp_tps[$k]}"
+        fi
+    fi
+
+    local rec="-md $mtp_file --spec-type draft-mtp --spec-draft-n-max $best_n --spec-draft-sampling $best_samp"
+    [ "$best_p" != "0.0" ] && rec="$rec --spec-draft-p-min $best_p"
+    if [ "$best_backend" = "0" ]; then
+        rec="$rec --no-spec-draft-backend-sampling"
+    else
+        rec="$rec --spec-draft-backend-sampling"
+    fi
+    local gain gain_pct
+    gain=$(awk -v b="$base_tps" -v w="$best_tps" 'BEGIN { if (b > 0) printf "%.2fx", w / b; else printf "n/a" }')
+    gain_pct=$(awk -v b="$base_tps" -v w="$best_tps" 'BEGIN { if (b > 0) printf "%+.1f%%", (w / b - 1) * 100; else printf "n/a" }')
+    local backend_label="on"; [ "$best_backend" = "0" ] && backend_label="off"
+    echo
+    echo "[LLM] Baseline (MTP off): ${base_tps} tok/s"
+    echo "[LLM] Winner: n-max=$best_n p-min=$best_p sampling=$best_samp backend-sampling=$backend_label -> ${best_tps} tok/s, accept ${mtp_acc[$best_key]}%"
+    echo "[LLM] Speedup: ${gain} (${gain_pct})"
+    if ! mtp_float_gt "$best_tps" "$base_tps"; then
+        echo "[LLM] Warning: MTP was not faster than baseline on these prompts/model."
+    fi
+
+    local current new_args
+    current=$(strip_mtp_flags "$selected_custom")
+    new_args="$current${current:+ }$rec"
+    echo "[LLM] entry now:   [${current}] ($selected_alias)"
+    echo "[LLM] entry after: [${new_args}]"
+    local ans got=0
+    read -rp "[LLM] Save this to the model line in $MODEL_LIST_FILE? [Y/n] " ans && got=1
+    [ "$got" = 1 ] || printf '\n'
+    if [ "$got" = 0 ] || [[ ! "${ans:-Y}" =~ ^[Yy]$ ]]; then
+        echo "[LLM] Not saved. Re-run: llm --mtp $selected_alias --file $mtp_file"
+        return 0
+    fi
+
+    local tmp; tmp=$(mktemp) || return 1
+    chmod --reference="$MODEL_LIST_FILE" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+    if ! LLM_NEW_ARGS="$new_args" awk -F'|' -v OFS='|' -v idx="$index" '
+            NR == idx { print $1, $2, ENVIRON["LLM_NEW_ARGS"]; next }
+            { print }' "$MODEL_LIST_FILE" > "$tmp"; then
+        rm -f "$tmp"
+        echo "[LLM] Error: could not rewrite $MODEL_LIST_FILE" >&2
+        return 1
+    fi
+    mv "$tmp" "$MODEL_LIST_FILE"
+    echo "[LLM] Saved: $(sed -n "${index}p" "$MODEL_LIST_FILE")"
+}
+
+# =============================================================================
 # Main Entry Point
 # =============================================================================
 
@@ -2807,6 +3535,7 @@ case "$1" in
     -sm|--scan-models) EXTRA_ARGS=("${@:2}"); scan_models ;;
     -s|--settings)    EXTRA_ARGS=("${@:2}"); configure_settings ;;
     -tn|--tune)       EXTRA_ARGS=("${@:2}"); tune_moe_cache "${EXTRA_ARGS[@]}" ;;
+    --mtp)            EXTRA_ARGS=("${@:2}"); tune_mtp "${EXTRA_ARGS[@]}" ;;
     -d|--delete)      EXTRA_ARGS=("${@:2}"); delete_model ;;
     -r|--run-silly)   EXTRA_ARGS=("${@:2}"); run_sillytavern_standalone ;;
     -dh|--run-deepseek) EXTRA_ARGS=("${@:3}"); run_deepseek_standalone "$2" ;;

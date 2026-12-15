@@ -44,7 +44,7 @@ in `llm_models.txt` field 3 (per model), `IK_TUNING`, or on the CLI:
 `--no-mmproj-offload` to every launch that has a projector (server and CLI), keeping those
 weights in host RAM: on this box the vision tower is ~700 MiB of VRAM that the MoE cache or
 KV can use, at the price of one PCIe read per image (~0.26 s at 2.7 GiB/s). Toggle with
-`llm -s` → `20) Memory / RAM` → `5) Projector in RAM`, or `RAM_MMPROJ_CPU="0"` in
+`llm -s` → `4) Memory / RAM` → `5) Projector in RAM`, or `RAM_MMPROJ_CPU="0"` in
 `llm_settings.conf`; an explicit `--mmproj-offload`/`-mmdev` in field 3 always wins.
 `llm --tune` uses the same placement, since a projector left on the GPU eats the cache's room.
 
@@ -83,6 +83,84 @@ recommendation, ~1 GB peak across workers). No patch, no copy of the tuner: the 
 keyed on `inspect.signature(replay)` and passes every call straight through if upstream
 changes the argument names, and `LLM_TUNE_JOBS=1` (or a non-fork platform) disables it.
 
+### Settings (`llm -s`)
+
+The settings menu is split into four submenus instead of one flat list:
+
+- **1) Sampling** — presets, temperature, top-p/k, min-p, typical, XTC, mirostat, dynamic
+temperature, presence/frequency/repeat penalties.
+- **2) MTP / DSpark / Speculative** — speculative type, draft model path (`-md`), draft
+`n-max`/`n-min`/`p-min`/`p-split`, `--spec-draft-sampling greedy|probabilistic`,
+`--[no-]spec-draft-backend-sampling`, `--spec-draft-n-ubatch`, `--spec-draft-threads`,
+and draft MoE on CPU (`-cmoed`). Covers the MTP/DSpark knobs the autotuner does not
+touch, including the DSpark confidence cutoff (`p-min`).
+- **3) Context & KV Cache** — context size, flash attention, main KV quantization
+(`-ctk`/`-ctv`, default `q8_0`) and draft/MTP/DSpark context quantization
+(`-ctkd`/`-ctvd`, default `q8_0`).
+- **4) Memory / RAM** — existing repack, prompt cache, context checkpoints, idle unload,
+projector-in-RAM settings.
+
+Global draft settings are emitted even when the global `S_SPEC_TYPE` is `none`, so
+they still apply to per-model MTP/DSpark lines written by `llm --mtp`; settings that
+match the script defaults emit no extra flags (draft KV `q8_0` is the default and is
+emitted). `R) Save & Run Model` rebuilds the full launch defaults with the new values
+before opening the model picker. Old `llm_settings.conf` files are migrated in place:
+missing keys get safe defaults on load and are written on save.
+
+### MTP tuning (`llm --mtp`)
+
+Attach an external MTP draft GGUF to a model, tune its speculative draft budget, and
+save the winning flags into that model's line in `llm_models.txt`:
+
+```bash
+llm --mtp                     # prompt for MTP file -> keep/move -> fzf model picker -> tune
+llm --mtp Swift --file mtp.gguf   # skip prompts: model query + MTP path
+llm --mtp Swift --file mtp.gguf --dry-run
+llm --mtp Swift --file mtp.gguf --no-pmin    # skip the p-min refinement phase
+```
+
+It prompts for the MTP file path, offers the same `[M]ove to storage / [K]eep in place`
+choice as the model scanner (default move to `$modelstorage`), then picks the model
+and runs a thorough benchmark sequence:
+
+- **baseline** — same model args with MTP off, for the speedup reference
+- **sampling mode compare** — `greedy` vs `probabilistic` draft sampling at `n=1`,
+  then the other mode is re-checked at the winning `n-max`; probabilistic usually
+  helps at non-greedy temperatures. At effective request temp <= 0 the server
+  disables rejection, both modes are identical, so the compare is skipped and
+  greedy stays selected.
+- **full n-max sweep** — every value `1..8` (`--max-nmax N` to extend) at `p-min=0`;
+  no hill-climb early stop, so one noisy point cannot hide the optimum; if the winner
+  lands on the boundary, the sweep auto-extends upward until it stops improving
+- **adaptive p-min refinement** — at the winning `n-max > 1` with greedy sampling,
+  tests `--spec-draft-p-min` `0.25/0.5/0.75`, then refines around the best with
+  ±0.125, keeping `p-min` only if it beats `0` (skipped for probabilistic sampling,
+  where p-min truncates sampled drafts)
+- **n-max neighbour check** — at the winning `p-min > 0`, re-checks neighbouring
+  `n-max` values to catch p-min/n-max interaction
+- **backend sampling compare** — draft sampler on backend vs CPU at the winner
+  (`--spec-draft-backend-sampling` / `--no-spec-draft-backend-sampling`)
+
+Every candidate is a short-lived `llama-server` on a free localhost port, measured
+through `/completion` across 3 fixed prompts (explanation+code, prose/dialogue,
+arithmetic/summary), 2 repeats each, 192 generated tokens each by default
+(`--tokens`/`--reps` override), with a 64-token warmup, fixed seeds, `ignore_eos`,
+prompt cache off and `predicted_per_second` / `draft_n_accepted` timings (median of
+the measured runs per candidate). Context is capped at `--ctx 8192` for tuning and
+the multimodal projector is skipped because it only adds load time and does not
+affect text MTP acceptance (`--ple` model shards are kept). KV quantization is not
+varied by the tuner: it uses the configured values (main and draft both `q8_0` by
+default). Logs land in
+`cache/mtp-tune/<alias>/`. Each line prints tok/s, draft acceptance and its speedup
+over the MTP-off baseline; the final summary prints baseline tok/s, winner tok/s and
+`Speedup: Nx (+P%)`. The winner (`-md <mtp> --spec-type draft-mtp
+--spec-draft-n-max N --spec-draft-sampling greedy|probabilistic`, plus
+`--spec-draft-p-min P` when useful and the chosen backend-sampling flag) is shown
+against the current line and offered for writing after confirmation; stale
+`-md`/`--spec-type`/`--spec-draft-n-max`/`n-min`/`p-min`/`sampling`/backend-sampling
+flags are replaced, all other flags stay.
+Mainline only (`ikllamacpp` translates MTP flags for launch but has no tuning path).
+
 Build options (CUDA/Vulkan/SYCL, static vs shared, etc.) are not hardcoded: `llm -C` opens ccmake on the build dir, then rebuild with `llm -c` (or wipe first with `llm -Re`).
 
 Compiler: **clang when installed**, gcc as fallback (`LLM_CC`/`LLM_CXX` override both).
@@ -109,9 +187,12 @@ llm -fh 192.168.1.50 # Connect Freehand to remote llama-server
 llm -pi             # Launch Pi coding agent
 llm -he             # Launch Hermes agent
 llm -u              # Upgrade llama.cpp, engines, and installed frontends
-llm -s              # Interactive sampling settings (temp, top-p, min-p, etc.)
-#                      P) applies a sampler preset: greedy | normal | xtc | mirostat | star
-#                      21/22) dynamic temperature: --dynatemp-range / --dynatemp-exp
-#                      (base temp +/- range scaled by entropy: cool when sure, hot when lost)
+llm -s              # Settings hub: Sampling / MTP-DSpark / Context-KV / Memory-RAM
+#                      Sampling: temp, top-p/k, min-p, typical, XTC, mirostat, dyn temp, penalties,
+#                                P) presets: greedy | normal | xtc | mirostat | star
+#                      MTP / DSpark: spec type, draft path, n-max/min/p-min/p-split, draft sampling,
+#                                    backend sampling, draft ubatch/threads, draft MoE-on-CPU
+#                      Context & KV: context size, flash attention, main KV K/V + draft KV K/V quant
+#                      Memory / RAM: repack, prompt cache, checkpoints, idle unload, projector
 llm -b              # Switch active llama.cpp backend
 ```
