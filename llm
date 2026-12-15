@@ -285,12 +285,12 @@ RAM_DEF_CACHE_MIB=8192
 RAM_DEF_CTXCP=32
 RAM_DEF_IDLE_SEC=600
 
-# The multimodal projector (--mmproj) is its own GGUF with its own device placement:
-# -ot never matches it, --no-mmproj-offload / -mmdev is the switch. Keeping it in host
-# RAM costs the image encoder a PCIe read per image (~0.7 GiB at this box's 2.7 GiB/s =
-# ~0.26 s) and frees that VRAM for the MoE cache / KV, which every token pays for.
-# 1 = projector stays in RAM (default), 0 = offload it to the GPU.
+# 1 = projector (--mmproj) in RAM, 0 = on GPU
 RAM_DEF_MMPROJ_CPU=1
+
+GPU_DEF_MOE_OPT=0
+GPU_DEF_MOE_CACHE_MIB=2048
+GPU_DEF_FIT_MIB=200
 
 save_settings() {
     cat > "$SETTINGS_FILE" <<EOF
@@ -333,6 +333,9 @@ RAM_CACHE_MIB="$RAM_CACHE_MIB"
 RAM_CTXCP="$RAM_CTXCP"
 RAM_IDLE_SEC="$RAM_IDLE_SEC"
 RAM_MMPROJ_CPU="$RAM_MMPROJ_CPU"
+GPU_MOE_OPT="$GPU_MOE_OPT"
+GPU_MOE_CACHE_MIB="$GPU_MOE_CACHE_MIB"
+GPU_FIT_MIB="$GPU_FIT_MIB"
 EOF
 }
 
@@ -341,9 +344,9 @@ if [ -f "$SETTINGS_FILE" ]; then
     source "$SETTINGS_FILE"
 else
     S_TEMP="0.7"
-    S_DYNATEMP_RANGE="0.2"
+    S_DYNATEMP_RANGE="0.0"
     S_DYNATEMP_EXP="1.0"
-    S_TOP_P="1.0"
+    S_TOP_P="0.9"
     S_TOP_K="0"
     S_MIN_P="0.0"
     S_XTC_PROB="0.0"
@@ -379,6 +382,9 @@ else
     RAM_CTXCP="$RAM_DEF_CTXCP"
     RAM_IDLE_SEC="$RAM_DEF_IDLE_SEC"
     RAM_MMPROJ_CPU="$RAM_DEF_MMPROJ_CPU"
+    GPU_MOE_OPT="$GPU_DEF_MOE_OPT"
+    GPU_MOE_CACHE_MIB="$GPU_DEF_MOE_CACHE_MIB"
+    GPU_FIT_MIB="$GPU_DEF_FIT_MIB"
     save_settings
 fi
 
@@ -424,7 +430,13 @@ case "$S_SPEC_CMOE" in 0|1) ;; *) S_SPEC_CMOE=0 ;; esac
 : "${RAM_CTXCP:=$RAM_DEF_CTXCP}"
 : "${RAM_IDLE_SEC:=$RAM_DEF_IDLE_SEC}"
 : "${RAM_MMPROJ_CPU:=$RAM_DEF_MMPROJ_CPU}"
+: "${GPU_MOE_OPT:=$GPU_DEF_MOE_OPT}"
+: "${GPU_MOE_CACHE_MIB:=$GPU_DEF_MOE_CACHE_MIB}"
+: "${GPU_FIT_MIB:=$GPU_DEF_FIT_MIB}"
 case "$RAM_MMPROJ_CPU" in 0|1) ;; *) RAM_MMPROJ_CPU=$RAM_DEF_MMPROJ_CPU ;; esac
+case "$GPU_MOE_OPT" in 0|1) ;; *) GPU_MOE_OPT=$GPU_DEF_MOE_OPT ;; esac
+[[ "$GPU_MOE_CACHE_MIB" =~ ^[0-9]+$ ]] || GPU_MOE_CACHE_MIB=$GPU_DEF_MOE_CACHE_MIB
+[[ "$GPU_FIT_MIB" =~ ^[0-9]+$ ]] || GPU_FIT_MIB=$GPU_DEF_FIT_MIB
 case "$RAM_NO_REPACK" in 0|1) ;; *) RAM_NO_REPACK=$RAM_DEF_NO_REPACK ;; esac
 [[ "$RAM_CACHE_MIB" =~ ^-?[0-9]+$ ]] || RAM_CACHE_MIB=$RAM_DEF_CACHE_MIB
 [[ "$RAM_CTXCP" =~ ^[0-9]+$ ]] || RAM_CTXCP=$RAM_DEF_CTXCP
@@ -465,7 +477,7 @@ set_backend_defaults() {
         *)
             LLAMA_REPO="https://github.com/ggerganov/llama.cpp.git"
             # Mainline llama.cpp defaults. CPU-only (no Vulkan copy = fast load), mmap+lazy, no spin.
-            DEFAULT_MODEL_ARGS="--poll 0 --poll-batch 0 --no-warmup -fa $S_FLASH_ATTN -ctk $S_CTK -ctv $S_CTV --load-mode mmap --lazy-mode on --cpu-strict 1 --cpu-strict-batch 1 --prio -1 -t $GEN_THREADS -tb $GEN_THREADS -ub 1024 $LLM_DEFAULTS"
+            DEFAULT_MODEL_ARGS="--poll 0 --poll-batch 0 --no-warmup -fa $S_FLASH_ATTN -ctk $S_CTK -ctv $S_CTV --load-mode mmap --lazy-mode on --cpu-strict 1 --cpu-strict-batch 1 -t $GEN_THREADS -tb $GEN_THREADS -ub 1024 $LLM_DEFAULTS"
             ;;
     esac
 }
@@ -484,17 +496,32 @@ build_ram_args() {
     PROFILE_ARGS=""
     PROFILE_SERVER_ARGS=""
 
+    # GPU knobs, before field 3 so a per-model flag wins (llama.cpp parsing last-wins)
+    local _moe_cache="${GPU_MOE_CACHE_MIB:-0}"
+    [[ "$_moe_cache" =~ ^[0-9]+$ ]] || _moe_cache=0
+
     if is_ik_backend; then
         # ik_llama.cpp has no -nr (it repacks at runtime via -rtr) and no
         # --sleep-idle-seconds. It does honour --cache-ram and --ctx-checkpoints.
         [ "$RAM_CACHE_MIB" != "$RAM_DEF_CACHE_MIB" ] && PROFILE_SERVER_ARGS+="--cache-ram $RAM_CACHE_MIB "
         [ "$RAM_CTXCP" != "$RAM_DEF_CTXCP" ] && PROFILE_SERVER_ARGS+="--ctx-checkpoints $RAM_CTXCP "
+        if [ "$GPU_MOE_OPT" = "1" ]; then
+            PROFILE_ARGS+="-cmoe "
+            [ "$_moe_cache" -gt 0 ] && PROFILE_ARGS+="--moe-cache-mib $_moe_cache "
+        fi
     else
         [ "$RAM_NO_REPACK" = "1" ] && PROFILE_ARGS="-nr"
         [ "$RAM_CACHE_MIB" != "$RAM_DEF_CACHE_MIB" ] && PROFILE_SERVER_ARGS+="--cache-ram $RAM_CACHE_MIB "
         # --ctx-checkpoints is the long form of -ctxcp; both builds accept it.
         [ "$RAM_CTXCP" != "$RAM_DEF_CTXCP" ] && PROFILE_SERVER_ARGS+="--ctx-checkpoints $RAM_CTXCP "
         PROFILE_SERVER_ARGS+="--sleep-idle-seconds $RAM_IDLE_SEC "
+        if [ "$GPU_MOE_OPT" = "1" ]; then
+            PROFILE_ARGS+=" -cmoe --moe-cache-cpu-share 0 "
+            [ "$_moe_cache" -gt 0 ] && PROFILE_ARGS+="--moe-cache-mib $_moe_cache "
+        fi
+        if [[ "${GPU_FIT_MIB:-0}" =~ ^[0-9]+$ ]] && [ "$GPU_FIT_MIB" -gt 0 ]; then
+            PROFILE_ARGS+="-fitt $GPU_FIT_MIB "
+        fi
     fi
 }
 
@@ -994,6 +1021,9 @@ configure_ram_settings() {
                 "3)" "Context checkpoints" "[$RAM_CTXCP]" "per-slot KV checkpoint copies (0=off)" \
                 "4)" "Idle unload sec" "[$RAM_IDLE_SEC]" "server unloads the model when idle (1+ = seconds, -1 = never)" \
                 "5)" "Projector in RAM" "[$([ "$RAM_MMPROJ_CPU" = 1 ] && echo yes || echo no)]" "mmproj/vision weights on CPU, frees VRAM for cache/KV" \
+                "6)" "GPU MoE optimisation" "[$([ "$GPU_MOE_OPT" = 1 ] && echo on || echo off)]" "experts on CPU, cache in VRAM (-cmoe, share 0)" \
+                "7)" "MoE cache MiB" "[$GPU_MOE_CACHE_MIB]" "--moe-cache-mib, trades VRAM against -c" \
+                "8)" "Fit target MiB" "[$GPU_FIT_MIB]" "-fitt, VRAM left free (0=off)" \
                 "R)" "Reset to defaults" "" "" \
                 "B)" "Back" "" "" |
             fzf --prompt="Memory / RAM > " | awk '{print $1}' | tr -d ')'
@@ -1008,9 +1038,15 @@ configure_ram_settings() {
             4) read -p "Idle unload seconds (current: $RAM_IDLE_SEC, -1=never, 1+): " v
                [[ "$v" =~ ^-?[0-9]+$ ]] && [ "$v" -ge -1 ] && [ "$v" != "0" ] && RAM_IDLE_SEC="$v" ;;
             5) [ "$RAM_MMPROJ_CPU" = "1" ] && RAM_MMPROJ_CPU=0 || RAM_MMPROJ_CPU=1 ;;
+            6) [ "$GPU_MOE_OPT" = "1" ] && GPU_MOE_OPT=0 || GPU_MOE_OPT=1 ;;
+            7) read -p "MoE cache MiB (current: $GPU_MOE_CACHE_MIB, 0=off): " v
+               [[ "$v" =~ ^[0-9]+$ ]] && GPU_MOE_CACHE_MIB="$v" ;;
+            8) read -p "Fit target MiB (current: $GPU_FIT_MIB, 0=off): " v
+               [[ "$v" =~ ^[0-9]+$ ]] && GPU_FIT_MIB="$v" ;;
             R) RAM_NO_REPACK=$RAM_DEF_NO_REPACK; RAM_CACHE_MIB=$RAM_DEF_CACHE_MIB
                RAM_CTXCP=$RAM_DEF_CTXCP; RAM_IDLE_SEC=$RAM_DEF_IDLE_SEC
-               RAM_MMPROJ_CPU=$RAM_DEF_MMPROJ_CPU ;;
+               RAM_MMPROJ_CPU=$RAM_DEF_MMPROJ_CPU; GPU_MOE_OPT=$GPU_DEF_MOE_OPT
+               GPU_MOE_CACHE_MIB=$GPU_DEF_MOE_CACHE_MIB; GPU_FIT_MIB=$GPU_DEF_FIT_MIB ;;
             B) return ;;
         esac
     done
@@ -1047,6 +1083,14 @@ apply_sampler_preset() {
             S_TEMP="0.7"; S_TOP_P="1.0"; S_TOP_K="0"; S_MIN_P="0.0"
             S_XTC_PROB="0.0"
             S_DYNATEMP_RANGE="0.2"; S_DYNATEMP_EXP="1.0" ;;
+        trim)
+            # temp 0.7 with a 0.9 nucleus, nothing else: the dynatemp idea without
+            # the per-token entropy cost. Measured on the 33-task agentic/coding
+            # suite (Swift-Qwen4, IQ3_S, 2026-12): fewest turns and tokens of the
+            # configs tried (17 vs 22 turns per 4 tasks); pass rate unchanged.
+            S_TEMP="0.7"; S_TOP_P="0.9"; S_TOP_K="0"; S_MIN_P="0.0"
+            S_XTC_PROB="0.0"
+            S_DYNATEMP_RANGE="0.0"; S_DYNATEMP_EXP="1.0" ;;
     esac
 }
 
@@ -1060,6 +1104,7 @@ current_sampler_preset() {
     if [ "$S_TEMP" = "0.0" ] || [ "$S_TEMP" = "0" ]; then echo greedy; return; fi
     if [ "$S_XTC_PROB" != "0.0" ] && [ "$S_XTC_PROB" != "0" ]; then echo xtc; return; fi
     if [ "$S_TEMP" = "1.0" ] && [ "$S_TOP_K" = "5" ] && [ "$S_MIN_P" = "0.05" ]; then echo normal; return; fi
+    if [ "$S_TEMP" = "0.7" ] && [ "$S_TOP_P" = "0.9" ] && [ "$S_TOP_K" = "0" ] && [ "$S_MIN_P" = "0.0" ]; then echo trim; return; fi
     echo custom
 }
 
@@ -1076,7 +1121,7 @@ configure_sampling_settings() {
     while true; do
         local preset_now=$(current_sampler_preset)
         local options=$(
-            printf "%-3s %-25s %-22s %b%s%b\n" "P)" "Preset" "[$preset_now]" "$w_desc" "- greedy / normal / xtc / mirostat / star" "$w_res"
+            printf "%-3s %-25s %-22s %b%s%b\n" "P)" "Preset" "[$preset_now]" "$w_desc" "- greedy / normal / xtc / mirostat / star / trim" "$w_res"
             if [ "$S_MIROSTAT" == "0" ]; then
             printf "%-3s %-25s %-22s %b%s%b\n" "1)" "Temperature" "[$S_TEMP]" "$w_desc" "- Controls randomness (0 = greedy, higher = creative)" "$w_res"
             printf "%-3s %-25s %-22s %b%s%b\n" "2)" "Top-P" "[$S_TOP_P]" "$w_desc" "- Nucleus sampling (1.0 = off, lower = stricter)" "$w_res"
@@ -1131,6 +1176,7 @@ configure_sampling_settings() {
                         "xtc - temp 0.4 / top-k 40 / XTC 0.5, deepest reads (writes longer)" \
                         "mirostat - entropy target 2 / 5.0, forces --temp 1.0" \
                         "star - temp 0.7 +/-0.2 by entropy, cool when sure" \
+                        "trim - temp 0.7 / top-p 0.9, crisp nucleus, no dynatemp" \
                          | fzf --prompt="Sampler preset > " | awk '{print $1}')
                 if [ -n "$pv" ]; then
                     apply_sampler_preset "$pv"
@@ -1278,12 +1324,12 @@ configure_settings() {
         local ctx_now="ctx:$S_CTX_SIZE,fa:$S_FLASH_ATTN,kv:$S_CTK/$S_CTV,dkv:$S_SPEC_CTK/$S_SPEC_CTV"
         local repack_state="repack"
         [ "$RAM_NO_REPACK" = "1" ] && repack_state="no-repack"
-        local ram_now="$repack_state,cache:${RAM_CACHE_MIB}M,ckpt:${RAM_CTXCP},idle:${RAM_IDLE_SEC}s,mmproj:$([ "$RAM_MMPROJ_CPU" = 1 ] && echo ram || echo gpu)"
+        local ram_now="$repack_state,cache:${RAM_CACHE_MIB}M,ckpt:${RAM_CTXCP},idle:${RAM_IDLE_SEC}s,mmproj:$([ "$RAM_MMPROJ_CPU" = 1 ] && echo ram || echo gpu),moe:$([ "$GPU_MOE_OPT" = 1 ] && echo "on/${GPU_MOE_CACHE_MIB}M" || echo off),fitt:${GPU_FIT_MIB}"
         local options=$(
             printf "%-3s %-25s %-30s %b%s%b\n" "1)" "Sampling" "[$preset_now]" "$w_desc" "- temp, top-p/k, min-p, typical, XTC, mirostat, dyn temp, penalties" "$w_res"
             printf "%-3s %-25s %-30s %b%s%b\n" "2)" "MTP / DSpark / Speculative" "[$spec_now]" "$w_desc" "- spec type, draft model, n-max/min/p-min, sampling, ubatch, threads" "$w_res"
             printf "%-3s %-25s %-30s %b%s%b\n" "3)" "Context & KV Cache" "[$ctx_now]" "$w_desc" "- context size, flash attn, main + MTP/DSpark KV quantization" "$w_res"
-            printf "%-3s %-25s %-30s %b%s%b\n" "4)" "Memory / RAM" "[$ram_now]" "$w_desc" "- repack, prompt cache, checkpoints, idle unload, projector" "$w_res"
+            printf "%-3s %-25s %-30s %b%s%b\n" "4)" "Memory / RAM" "[$ram_now]" "$w_desc" "- repack, prompt cache, checkpoints, idle unload, projector, GPU MoE, fit" "$w_res"
             printf "%-3s %-25s %-30s %b%s%b\n" "S)" "Save & Exit" "" "" "" ""
             printf "%-3s %-25s %-30s %b%s%b\n" "R)" "Save & Run Model" "" "" "" ""
         )
