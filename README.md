@@ -100,24 +100,27 @@ touch, including the DSpark confidence cutoff (`p-min`).
 - **4) Memory / RAM** — existing repack, prompt cache, context checkpoints, idle unload,
 projector-in-RAM, plus the GPU MoE knobs below.
 
-**GPU MoE optimisation (6–8 in Memory / RAM), mainline `-cmoe` mode.**
+**GPU MoE optimisation (6–10 in Memory / RAM), mainline `-cmoe` mode.**
 
 - `6) GPU MoE optimisation` (`GPU_MOE_OPT=1`) emits `-cmoe --moe-cache-cpu-share 0`:
   experts stay in host RAM, the hot ones are kept in a VRAM cache. The share is pinned to
   0 on purpose — once the cache is sized so most experts hit, computing missed experts on
   the CPU costs more than uploading them (Qwen4-35B-A3B, cache 4368 MiB: share 0 →
   24.8 t/s, share 0.95 → 18.6 t/s; on a small cache the CPU share can still win).
-- `7) MoE cache MiB` (`GPU_MOE_CACHE_MIB`, default 2048) → `--moe-cache-mib N`. This is the
-  speed/context lever: that VRAM is what `-c` could have had instead, so raise it for speed
-  and lower it, or raise `-c`, for context.
-- `8) Fit target MiB` (`GPU_FIT_MIB`, default 200) → `-fitt N`, a global default that leaves
-  N MiB of device memory free (0 = off; a per-model `-fitt` in field 3 still wins).
+- `7) MoE target` (`GPU_MOE_TARGET`, `cache` | `ctx`) says which of the two numbers is the
+  lever; the other side is derived:
+  - `cache` (default): `8) MoE cache MiB` (`GPU_MOE_CACHE_MIB`, 2048) → `--moe-cache-mib
+    N`. Leave `-c` out of the model line and llama.cpp picks the context that still fits
+    next to the cache (Qwen4-35B-A3B, 4000 MiB + `-fitt 200` → n_ctx 98560).
+  - `ctx`: `9) MoE ctx tokens` (`GPU_MOE_CTX`, 0 = off) → `-c N` plus `--moe-cache-fit`,
+    which lets llama.cpp pick the cache that fills what is left (mainline 2026-12-17+;
+    on an older binary it falls back to `--moe-cache-mib`). Use this when you need a
+    given context, e.g. 16000 tokens: the cache still gets the rest of the VRAM.
+- `10) Fit target MiB` (`GPU_FIT_MIB`, default 200) → `-fitt N`, a global default that
+  leaves N MiB of device memory free (0 = off; a per-model `-fitt` in field 3 still wins).
 
-`-c` is never touched by these knobs. Leave `-c` out of the model line and llama.cpp's fit
-picks the context that still fits next to the cache (Qwen4-35B-A3B, 4000 MiB cache +
-`-fitt 200` → n_ctx 98560), which is what makes the cache MiB the speed/context lever.
-Do not write `-c 0`: it means `n_ctx_train` (1M on Qwen4) and disables that reduction —
-measured 4.5 t/s with `-c 0 -fitt 100 -cmoe`. `ikllamacpp` gets only `-cmoe
+Do not write `-c 0` in a model line: it means `n_ctx_train` (1M on Qwen4) and disables the
+fit's context reduction — measured 4.5 t/s with `-c 0 -fitt 100 -cmoe`. `ikllamacpp` gets only `-cmoe
 --moe-cache-mib N` (no cpu-share, no `-fitt`).
 
 Global draft settings are emitted even when the global `S_SPEC_TYPE` is `none`, so

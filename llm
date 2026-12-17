@@ -120,7 +120,9 @@ build_llm_defaults() {
     LLM_DEFAULTS+="--presence-penalty $S_PRESENCE --frequency-penalty $S_FREQUENCY --repeat-penalty $S_PENALTY_REPEAT --repeat-last-n $S_PENALTY_LAST_N "
     LLM_DEFAULTS+="$(build_spec_args)"
     LLM_DEFAULTS+="$(build_draft_args)"
-    if [ "$S_CTX_SIZE" != "0" ] && [ -n "$S_CTX_SIZE" ]; then
+    # target=ctx with its own -c in the MoE block: that one is emitted there, not twice
+    if [ "$S_CTX_SIZE" != "0" ] && [ -n "$S_CTX_SIZE" ] \
+       && ! { [ "$GPU_MOE_OPT" = "1" ] && [ "$GPU_MOE_TARGET" = "ctx" ] && [ "${GPU_MOE_CTX:-0}" -gt 0 ]; }; then
         LLM_DEFAULTS+="-c $S_CTX_SIZE "
     fi
     if [ -n "$S_DRAFT_MODEL" ] && [ "$S_DRAFT_MODEL" != '""' ]; then
@@ -289,7 +291,9 @@ RAM_DEF_IDLE_SEC=600
 RAM_DEF_MMPROJ_CPU=1
 
 GPU_DEF_MOE_OPT=0
+GPU_DEF_MOE_TARGET=cache
 GPU_DEF_MOE_CACHE_MIB=2048
+GPU_DEF_MOE_CTX=0
 GPU_DEF_FIT_MIB=200
 
 save_settings() {
@@ -334,7 +338,9 @@ RAM_CTXCP="$RAM_CTXCP"
 RAM_IDLE_SEC="$RAM_IDLE_SEC"
 RAM_MMPROJ_CPU="$RAM_MMPROJ_CPU"
 GPU_MOE_OPT="$GPU_MOE_OPT"
+GPU_MOE_TARGET="$GPU_MOE_TARGET"
 GPU_MOE_CACHE_MIB="$GPU_MOE_CACHE_MIB"
+GPU_MOE_CTX="$GPU_MOE_CTX"
 GPU_FIT_MIB="$GPU_FIT_MIB"
 EOF
 }
@@ -383,7 +389,9 @@ else
     RAM_IDLE_SEC="$RAM_DEF_IDLE_SEC"
     RAM_MMPROJ_CPU="$RAM_DEF_MMPROJ_CPU"
     GPU_MOE_OPT="$GPU_DEF_MOE_OPT"
+    GPU_MOE_TARGET="$GPU_DEF_MOE_TARGET"
     GPU_MOE_CACHE_MIB="$GPU_DEF_MOE_CACHE_MIB"
+    GPU_MOE_CTX="$GPU_DEF_MOE_CTX"
     GPU_FIT_MIB="$GPU_DEF_FIT_MIB"
     save_settings
 fi
@@ -431,11 +439,15 @@ case "$S_SPEC_CMOE" in 0|1) ;; *) S_SPEC_CMOE=0 ;; esac
 : "${RAM_IDLE_SEC:=$RAM_DEF_IDLE_SEC}"
 : "${RAM_MMPROJ_CPU:=$RAM_DEF_MMPROJ_CPU}"
 : "${GPU_MOE_OPT:=$GPU_DEF_MOE_OPT}"
+: "${GPU_MOE_TARGET:=$GPU_DEF_MOE_TARGET}"
 : "${GPU_MOE_CACHE_MIB:=$GPU_DEF_MOE_CACHE_MIB}"
+: "${GPU_MOE_CTX:=$GPU_DEF_MOE_CTX}"
 : "${GPU_FIT_MIB:=$GPU_DEF_FIT_MIB}"
 case "$RAM_MMPROJ_CPU" in 0|1) ;; *) RAM_MMPROJ_CPU=$RAM_DEF_MMPROJ_CPU ;; esac
 case "$GPU_MOE_OPT" in 0|1) ;; *) GPU_MOE_OPT=$GPU_DEF_MOE_OPT ;; esac
+case "$GPU_MOE_TARGET" in cache|ctx) ;; *) GPU_MOE_TARGET=$GPU_DEF_MOE_TARGET ;; esac
 [[ "$GPU_MOE_CACHE_MIB" =~ ^[0-9]+$ ]] || GPU_MOE_CACHE_MIB=$GPU_DEF_MOE_CACHE_MIB
+[[ "$GPU_MOE_CTX" =~ ^[0-9]+$ ]] || GPU_MOE_CTX=$GPU_DEF_MOE_CTX
 [[ "$GPU_FIT_MIB" =~ ^[0-9]+$ ]] || GPU_FIT_MIB=$GPU_DEF_FIT_MIB
 case "$RAM_NO_REPACK" in 0|1) ;; *) RAM_NO_REPACK=$RAM_DEF_NO_REPACK ;; esac
 [[ "$RAM_CACHE_MIB" =~ ^-?[0-9]+$ ]] || RAM_CACHE_MIB=$RAM_DEF_CACHE_MIB
@@ -492,6 +504,17 @@ SERVER_ARGS="--slot-save-path $BASE_DIR/cache --jinja --parallel 1"
 # purpose: context is model-specific and belongs in llm_models.txt field 3.
 # Both vars are prepended to the model/CLI args, so anything the user sets later
 # still wins (llama.cpp parses last-wins) - no duplicate-flag detection needed.
+# does llama-server know an optional flag? (cached probe of --help)
+server_has_flag() {
+    if [ -z "$_SERVER_HELP_PROBED" ]; then
+        _SERVER_HELP_PROBED=1
+        _SERVER_HELP=""
+        local b="$LLAMA_DIR/build/bin/llama-server"
+        [ -x "$b" ] && _SERVER_HELP=$("$b" --help 2>&1)
+    fi
+    case "$_SERVER_HELP" in *"$1"*) return 0 ;; *) return 1 ;; esac
+}
+
 build_ram_args() {
     PROFILE_ARGS=""
     PROFILE_SERVER_ARGS=""
@@ -503,21 +526,37 @@ build_ram_args() {
     if is_ik_backend; then
         # ik_llama.cpp has no -nr (it repacks at runtime via -rtr) and no
         # --sleep-idle-seconds. It does honour --cache-ram and --ctx-checkpoints.
+        # -cmoe --moe-cache-mib only; no --moe-cache-cpu-share, no -fitt, no --moe-cache-fit.
         [ "$RAM_CACHE_MIB" != "$RAM_DEF_CACHE_MIB" ] && PROFILE_SERVER_ARGS+="--cache-ram $RAM_CACHE_MIB "
         [ "$RAM_CTXCP" != "$RAM_DEF_CTXCP" ] && PROFILE_SERVER_ARGS+="--ctx-checkpoints $RAM_CTXCP "
         if [ "$GPU_MOE_OPT" = "1" ]; then
             PROFILE_ARGS+="-cmoe "
+            [ "$GPU_MOE_TARGET" = "ctx" ] && [ "${GPU_MOE_CTX:-0}" -gt 0 ] && PROFILE_ARGS+="-c $GPU_MOE_CTX "
             [ "$_moe_cache" -gt 0 ] && PROFILE_ARGS+="--moe-cache-mib $_moe_cache "
         fi
     else
-        [ "$RAM_NO_REPACK" = "1" ] && PROFILE_ARGS="-nr"
+        [ "$RAM_NO_REPACK" = "1" ] && PROFILE_ARGS="-nr "
         [ "$RAM_CACHE_MIB" != "$RAM_DEF_CACHE_MIB" ] && PROFILE_SERVER_ARGS+="--cache-ram $RAM_CACHE_MIB "
         # --ctx-checkpoints is the long form of -ctxcp; both builds accept it.
         [ "$RAM_CTXCP" != "$RAM_DEF_CTXCP" ] && PROFILE_SERVER_ARGS+="--ctx-checkpoints $RAM_CTXCP "
         PROFILE_SERVER_ARGS+="--sleep-idle-seconds $RAM_IDLE_SEC "
         if [ "$GPU_MOE_OPT" = "1" ]; then
             PROFILE_ARGS+=" -cmoe --moe-cache-cpu-share 0 "
-            [ "$_moe_cache" -gt 0 ] && PROFILE_ARGS+="--moe-cache-mib $_moe_cache "
+            if [ "$GPU_MOE_TARGET" = "ctx" ]; then
+                # ctx is the lever: GPU_MOE_CTX, else the 3) Context Size setting,
+                # else a -c already in the model line; the cache fills what is left
+                local _ctx_t="${GPU_MOE_CTX:-0}"
+                [ "$_ctx_t" -gt 0 ] || _ctx_t="${S_CTX_SIZE:-0}"
+                case " ${selected_custom:-} " in *" -c "*|*" --ctx-size "*) _ctx_t=1 ;; esac
+                if [ "$_ctx_t" -gt 0 ] && server_has_flag --moe-cache-fit; then
+                    [ "${GPU_MOE_CTX:-0}" -gt 0 ] && PROFILE_ARGS+="-c $GPU_MOE_CTX "
+                    PROFILE_ARGS+="--moe-cache-fit "
+                else
+                    [ "$_moe_cache" -gt 0 ] && PROFILE_ARGS+="--moe-cache-mib $_moe_cache "
+                fi
+            else
+                [ "$_moe_cache" -gt 0 ] && PROFILE_ARGS+="--moe-cache-mib $_moe_cache "
+            fi
         fi
         if [[ "${GPU_FIT_MIB:-0}" =~ ^[0-9]+$ ]] && [ "$GPU_FIT_MIB" -gt 0 ]; then
             PROFILE_ARGS+="-fitt $GPU_FIT_MIB "
@@ -1022,8 +1061,10 @@ configure_ram_settings() {
                 "4)" "Idle unload sec" "[$RAM_IDLE_SEC]" "server unloads the model when idle (1+ = seconds, -1 = never)" \
                 "5)" "Projector in RAM" "[$([ "$RAM_MMPROJ_CPU" = 1 ] && echo yes || echo no)]" "mmproj/vision weights on CPU, frees VRAM for cache/KV" \
                 "6)" "GPU MoE optimisation" "[$([ "$GPU_MOE_OPT" = 1 ] && echo on || echo off)]" "experts on CPU, cache in VRAM (-cmoe, share 0)" \
-                "7)" "MoE cache MiB" "[$GPU_MOE_CACHE_MIB]" "--moe-cache-mib, trades VRAM against -c" \
-                "8)" "Fit target MiB" "[$GPU_FIT_MIB]" "-fitt, VRAM left free (0=off)" \
+                "7)" "MoE target" "[$GPU_MOE_TARGET]" "cache -> --moe-cache-mib N, ctx auto; ctx -> -c N, cache auto" \
+                "8)" "MoE cache MiB" "[$GPU_MOE_CACHE_MIB]" "--moe-cache-mib (target=cache)" \
+                "9)" "MoE ctx tokens" "[$GPU_MOE_CTX]" "-c for target=ctx (0 = use 3) Context Size)" \
+                "10)" "Fit target MiB" "[$GPU_FIT_MIB]" "-fitt, VRAM left free (0=off)" \
                 "R)" "Reset to defaults" "" "" \
                 "B)" "Back" "" "" |
             fzf --prompt="Memory / RAM > " | awk '{print $1}' | tr -d ')'
@@ -1039,14 +1080,19 @@ configure_ram_settings() {
                [[ "$v" =~ ^-?[0-9]+$ ]] && [ "$v" -ge -1 ] && [ "$v" != "0" ] && RAM_IDLE_SEC="$v" ;;
             5) [ "$RAM_MMPROJ_CPU" = "1" ] && RAM_MMPROJ_CPU=0 || RAM_MMPROJ_CPU=1 ;;
             6) [ "$GPU_MOE_OPT" = "1" ] && GPU_MOE_OPT=0 || GPU_MOE_OPT=1 ;;
-            7) read -p "MoE cache MiB (current: $GPU_MOE_CACHE_MIB, 0=off): " v
+            7) [ "$GPU_MOE_TARGET" = "cache" ] && GPU_MOE_TARGET=ctx || GPU_MOE_TARGET=cache ;;
+            8) read -p "MoE cache MiB (current: $GPU_MOE_CACHE_MIB, 0=off): " v
                [[ "$v" =~ ^[0-9]+$ ]] && GPU_MOE_CACHE_MIB="$v" ;;
-            8) read -p "Fit target MiB (current: $GPU_FIT_MIB, 0=off): " v
+            9) read -p "MoE ctx tokens (current: $GPU_MOE_CTX, 0=off): " v
+               [[ "$v" =~ ^[0-9]+$ ]] && GPU_MOE_CTX="$v" ;;
+            10) read -p "Fit target MiB (current: $GPU_FIT_MIB, 0=off): " v
                [[ "$v" =~ ^[0-9]+$ ]] && GPU_FIT_MIB="$v" ;;
             R) RAM_NO_REPACK=$RAM_DEF_NO_REPACK; RAM_CACHE_MIB=$RAM_DEF_CACHE_MIB
                RAM_CTXCP=$RAM_DEF_CTXCP; RAM_IDLE_SEC=$RAM_DEF_IDLE_SEC
                RAM_MMPROJ_CPU=$RAM_DEF_MMPROJ_CPU; GPU_MOE_OPT=$GPU_DEF_MOE_OPT
-               GPU_MOE_CACHE_MIB=$GPU_DEF_MOE_CACHE_MIB; GPU_FIT_MIB=$GPU_DEF_FIT_MIB ;;
+               GPU_MOE_TARGET=$GPU_DEF_MOE_TARGET
+               GPU_MOE_CACHE_MIB=$GPU_DEF_MOE_CACHE_MIB; GPU_MOE_CTX=$GPU_DEF_MOE_CTX
+               GPU_FIT_MIB=$GPU_DEF_FIT_MIB ;;
             B) return ;;
         esac
     done
@@ -1324,7 +1370,11 @@ configure_settings() {
         local ctx_now="ctx:$S_CTX_SIZE,fa:$S_FLASH_ATTN,kv:$S_CTK/$S_CTV,dkv:$S_SPEC_CTK/$S_SPEC_CTV"
         local repack_state="repack"
         [ "$RAM_NO_REPACK" = "1" ] && repack_state="no-repack"
-        local ram_now="$repack_state,cache:${RAM_CACHE_MIB}M,ckpt:${RAM_CTXCP},idle:${RAM_IDLE_SEC}s,mmproj:$([ "$RAM_MMPROJ_CPU" = 1 ] && echo ram || echo gpu),moe:$([ "$GPU_MOE_OPT" = 1 ] && echo "on/${GPU_MOE_CACHE_MIB}M" || echo off),fitt:${GPU_FIT_MIB}"
+        local moe_now=off
+        if [ "$GPU_MOE_OPT" = "1" ]; then
+            if [ "$GPU_MOE_TARGET" = "ctx" ]; then moe_now="on/ctx${GPU_MOE_CTX}t"; else moe_now="on/${GPU_MOE_CACHE_MIB}M"; fi
+        fi
+        local ram_now="$repack_state,cache:${RAM_CACHE_MIB}M,ckpt:${RAM_CTXCP},idle:${RAM_IDLE_SEC}s,mmproj:$([ "$RAM_MMPROJ_CPU" = 1 ] && echo ram || echo gpu),moe:${moe_now},fitt:${GPU_FIT_MIB}"
         local options=$(
             printf "%-3s %-25s %-30s %b%s%b\n" "1)" "Sampling" "[$preset_now]" "$w_desc" "- temp, top-p/k, min-p, typical, XTC, mirostat, dyn temp, penalties" "$w_res"
             printf "%-3s %-25s %-30s %b%s%b\n" "2)" "MTP / DSpark / Speculative" "[$spec_now]" "$w_desc" "- spec type, draft model, n-max/min/p-min, sampling, ubatch, threads" "$w_res"
