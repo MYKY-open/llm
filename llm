@@ -332,6 +332,10 @@ S_DRAFT_MODEL="$S_DRAFT_MODEL"
 S_CTK="$S_CTK"
 S_CTV="$S_CTV"
 S_FLASH_ATTN="$S_FLASH_ATTN"
+S_UB="$S_UB"
+S_BATCH="$S_BATCH"
+S_THREADS="$S_THREADS"
+S_PARALLEL="$S_PARALLEL"
 RAM_NO_REPACK="$RAM_NO_REPACK"
 RAM_CACHE_MIB="$RAM_CACHE_MIB"
 RAM_CTXCP="$RAM_CTXCP"
@@ -383,6 +387,10 @@ else
     S_CTK="q8_0"
     S_CTV="q8_0"
     S_FLASH_ATTN="on"
+    S_UB="0"
+    S_BATCH="0"
+    S_THREADS="0"
+    S_PARALLEL="0"
     RAM_NO_REPACK="$RAM_DEF_NO_REPACK"
     RAM_CACHE_MIB="$RAM_DEF_CACHE_MIB"
     RAM_CTXCP="$RAM_DEF_CTXCP"
@@ -414,6 +422,11 @@ fi
 : "${S_CTK:=q8_0}"
 : "${S_CTV:=q8_0}"
 : "${S_FLASH_ATTN:=on}"
+# Perf / batching knobs (llm -s > 5). 0 = backend/auto default, no flag emitted.
+: "${S_UB:=0}"
+: "${S_BATCH:=0}"
+: "${S_THREADS:=0}"
+: "${S_PARALLEL:=0}"
 # KV quantization types accepted by both backends' llama-server --help.
 _kv_type_valid() {
     case "$1" in f32|f16|bf16|f8_e4m3|q8_0|q4_0|q4_1|iq4_nl|q5_0|q5_1) return 0 ;; *) return 1 ;; esac
@@ -429,6 +442,15 @@ case "$S_FLASH_ATTN" in on|off|auto) ;; *) S_FLASH_ATTN=on ;; esac
 case "$S_SPEC_SAMPLING" in greedy|probabilistic) ;; *) S_SPEC_SAMPLING=greedy ;; esac
 case "$S_SPEC_BACKEND_SAMPLING" in 0|1) ;; *) S_SPEC_BACKEND_SAMPLING=1 ;; esac
 case "$S_SPEC_CMOE" in 0|1) ;; *) S_SPEC_CMOE=0 ;; esac
+[[ "$S_UB" =~ ^[0-9]+$ ]] || S_UB=0
+[[ "$S_BATCH" =~ ^[0-9]+$ ]] || S_BATCH=0
+[[ "$S_THREADS" =~ ^[0-9]+$ ]] || S_THREADS=0
+[[ "$S_PARALLEL" =~ ^[0-9]+$ ]] || S_PARALLEL=0
+# Thread override: re-pin and re-export so the runtime matches the flags.
+if [ "$S_THREADS" != "0" ]; then
+    PIN_CPUS=$(printf '%s' "$PHYS_PIN" | tr ',' '\n' | head -n "$S_THREADS" | paste -sd, -)
+    export BLIS_NUM_THREADS=$S_THREADS OMP_NUM_THREADS=$S_THREADS
+fi
 [[ "$S_SPEC_P_MIN" =~ ^[0-9]+([.][0-9]+)?$ ]] || S_SPEC_P_MIN=0.00
 [[ "$S_SPEC_P_SPLIT" =~ ^[0-9]+([.][0-9]+)?$ ]] || S_SPEC_P_SPLIT=0.10
 [[ "$S_SPEC_N_UBATCH" =~ ^[0-9]+$ ]] || S_SPEC_N_UBATCH=0
@@ -484,12 +506,20 @@ set_backend_defaults() {
             # -ub 512, not 1024: on a CPU build the compute buffer scales with ubatch
             # (measured 310 MiB @512 vs 620 MiB @1024 on ling-3.0-tiny) and the bench
             # delta between them was inside noise, so the smaller ub is free RAM.
-            DEFAULT_MODEL_ARGS="$IK_TUNING --no-warmup -fa $S_FLASH_ATTN -ctk $S_CTK -ctv $S_CTV -t $GEN_THREADS -tb $GEN_THREADS -ub 512 $LLM_DEFAULTS"
+            local _ub=512 _t=$GEN_THREADS
+            [ "$S_UB" != "0" ] && _ub=$S_UB
+            [ "$S_THREADS" != "0" ] && _t=$S_THREADS
+            DEFAULT_MODEL_ARGS="$IK_TUNING --no-warmup -fa $S_FLASH_ATTN -ctk $S_CTK -ctv $S_CTV -t $_t -tb $_t -ub $_ub $LLM_DEFAULTS"
+            [ "$S_BATCH" != "0" ] && DEFAULT_MODEL_ARGS="$DEFAULT_MODEL_ARGS -b $S_BATCH "
             ;;
         *)
             LLAMA_REPO="https://github.com/ggerganov/llama.cpp.git"
             # Mainline llama.cpp defaults. CPU-only (no Vulkan copy = fast load), mmap+lazy, no spin.
-            DEFAULT_MODEL_ARGS="--poll 0 --poll-batch 0 --no-warmup -fa $S_FLASH_ATTN -ctk $S_CTK -ctv $S_CTV --load-mode mmap --lazy-mode on --cpu-strict 1 --cpu-strict-batch 1 -t $GEN_THREADS -tb $GEN_THREADS -ub 1024 $LLM_DEFAULTS"
+            local _ub=1024 _t=$GEN_THREADS
+            [ "$S_UB" != "0" ] && _ub=$S_UB
+            [ "$S_THREADS" != "0" ] && _t=$S_THREADS
+            DEFAULT_MODEL_ARGS="--poll 0 --poll-batch 0 --no-warmup -fa $S_FLASH_ATTN -ctk $S_CTK -ctv $S_CTV --load-mode mmap --lazy-mode on --cpu-strict 1 --cpu-strict-batch 1 -t $_t -tb $_t -ub $_ub $LLM_DEFAULTS"
+            [ "$S_BATCH" != "0" ] && DEFAULT_MODEL_ARGS="$DEFAULT_MODEL_ARGS -b $S_BATCH "
             ;;
     esac
 }
@@ -498,7 +528,9 @@ set_backend_defaults
 # Server-mode extra flags (applied on top of defaults for server modes)
 # --slot-save-path only enables manual /slots/save API, no auto-save.
 # --jinja explicit on (default on anyway). --parallel 1 keeps RAM flat.
-SERVER_ARGS="--slot-save-path $BASE_DIR/cache --jinja --parallel 1"
+_par=1
+[ "$S_PARALLEL" != "0" ] && _par=$S_PARALLEL
+SERVER_ARGS="--slot-save-path $BASE_DIR/cache --jinja --parallel $_par"
 
 # RAM knobs -> llama.cpp flags, set via `llm -s` -> Memory / RAM. No -c here on
 # purpose: context is model-specific and belongs in llm_models.txt field 3.
@@ -515,6 +547,26 @@ server_has_flag() {
     case "$_SERVER_HELP" in *"$1"*) return 0 ;; *) return 1 ;; esac
 }
 
+# MoE or dense? cached per model (path + mtime + size); the GGUF header is scanned
+# once for ffn_*_exps (expert) tensor names.
+model_kind() {
+    local path="$1" cache="$BASE_DIR/cache/model_kind" key stamp f kind
+    mkdir -p "$cache"
+    key=$(printf '%s' "$path" | md5sum | cut -d' ' -f1)
+    stamp=$(stat -c '%Y:%s' -- "$path" 2>/dev/null || echo '0:0')
+    f="$cache/$key"
+    if [ -f "$f" ] && [ "$(cut -d' ' -f1 "$f" 2>/dev/null)" = "$stamp" ]; then
+        cut -d' ' -f2 "$f"
+        return 0
+    fi
+    kind=dense
+    if head -c 33554432 -- "$path" 2>/dev/null | LC_ALL=C grep -aqE 'ffn_(up|down|gate|gate_up)_(ch)?exps'; then
+        kind=moe
+    fi
+    printf '%s %s\n' "$stamp" "$kind" > "$f" 2>/dev/null
+    printf '%s' "$kind"
+}
+
 build_ram_args() {
     PROFILE_ARGS=""
     PROFILE_SERVER_ARGS=""
@@ -522,6 +574,12 @@ build_ram_args() {
     # GPU knobs, before field 3 so a per-model flag wins (llama.cpp parsing last-wins)
     local _moe_cache="${GPU_MOE_CACHE_MIB:-0}"
     [[ "$_moe_cache" =~ ^[0-9]+$ ]] || _moe_cache=0
+    # MoE flags only for MoE models: -cmoe on a dense one fails to load. Dense gets
+    # the fit left alone, so --fit splits the layers GPU/CPU by the -fitt margin.
+    local _kind=""
+    if [ "$GPU_MOE_OPT" = "1" ] && [ -f "${selected_path:-}" ]; then
+        _kind=$(model_kind "$selected_path")
+    fi
 
     if is_ik_backend; then
         # ik_llama.cpp has no -nr (it repacks at runtime via -rtr) and no
@@ -529,9 +587,10 @@ build_ram_args() {
         # -cmoe --moe-cache-mib only; no --moe-cache-cpu-share, no -fitt, no --moe-cache-fit.
         [ "$RAM_CACHE_MIB" != "$RAM_DEF_CACHE_MIB" ] && PROFILE_SERVER_ARGS+="--cache-ram $RAM_CACHE_MIB "
         [ "$RAM_CTXCP" != "$RAM_DEF_CTXCP" ] && PROFILE_SERVER_ARGS+="--ctx-checkpoints $RAM_CTXCP "
-        if [ "$GPU_MOE_OPT" = "1" ]; then
+        [ "$GPU_MOE_OPT" = "1" ] && [ "$GPU_MOE_TARGET" = "ctx" ] && [ "${GPU_MOE_CTX:-0}" -gt 0 ] \
+            && PROFILE_ARGS+="-c $GPU_MOE_CTX "
+        if [ "$GPU_MOE_OPT" = "1" ] && [ "$_kind" != "dense" ]; then
             PROFILE_ARGS+="-cmoe "
-            [ "$GPU_MOE_TARGET" = "ctx" ] && [ "${GPU_MOE_CTX:-0}" -gt 0 ] && PROFILE_ARGS+="-c $GPU_MOE_CTX "
             [ "$_moe_cache" -gt 0 ] && PROFILE_ARGS+="--moe-cache-mib $_moe_cache "
         fi
     else
@@ -540,7 +599,10 @@ build_ram_args() {
         # --ctx-checkpoints is the long form of -ctxcp; both builds accept it.
         [ "$RAM_CTXCP" != "$RAM_DEF_CTXCP" ] && PROFILE_SERVER_ARGS+="--ctx-checkpoints $RAM_CTXCP "
         PROFILE_SERVER_ARGS+="--sleep-idle-seconds $RAM_IDLE_SEC "
-        if [ "$GPU_MOE_OPT" = "1" ]; then
+        # ctx target: -c is the lever for dense and MoE alike
+        [ "$GPU_MOE_OPT" = "1" ] && [ "$GPU_MOE_TARGET" = "ctx" ] && [ "${GPU_MOE_CTX:-0}" -gt 0 ] \
+            && PROFILE_ARGS+="-c $GPU_MOE_CTX "
+        if [ "$GPU_MOE_OPT" = "1" ] && [ "$_kind" != "dense" ]; then
             PROFILE_ARGS+=" -cmoe --moe-cache-cpu-share 0 "
             if [ "$GPU_MOE_TARGET" = "ctx" ]; then
                 # ctx is the lever: GPU_MOE_CTX, else the 3) Context Size setting,
@@ -549,7 +611,6 @@ build_ram_args() {
                 [ "$_ctx_t" -gt 0 ] || _ctx_t="${S_CTX_SIZE:-0}"
                 case " ${selected_custom:-} " in *" -c "*|*" --ctx-size "*) _ctx_t=1 ;; esac
                 if [ "$_ctx_t" -gt 0 ] && server_has_flag --moe-cache-fit; then
-                    [ "${GPU_MOE_CTX:-0}" -gt 0 ] && PROFILE_ARGS+="-c $GPU_MOE_CTX "
                     PROFILE_ARGS+="--moe-cache-fit "
                 else
                     [ "$_moe_cache" -gt 0 ] && PROFILE_ARGS+="--moe-cache-mib $_moe_cache "
@@ -585,6 +646,25 @@ C_RST=$'\033[0m'
 C_GRN=$'\033[32m'
 C_RED=$'\033[31m'
 C_YLW=$'\033[33m'
+C_CYN=$'\033[36m'
+C_WHT=$'\033[97m'
+
+# Menu value coloring: green = enabled/on, red = disabled/off/zero, yellow = custom/other.
+_cval() {
+    case "$1" in
+        0|off|none|no|false|"") printf '%s%s%s' "$C_RED" "$1" "$C_RST" ;;
+        on|yes|true|auto) printf '%s%s%s' "$C_GRN" "$1" "$C_RST" ;;
+        greedy|normal|xtc|mirostat|star|trim) printf '%s%s%s' "$C_GRN" "$1" "$C_RST" ;;
+        *) printf '%s%s%s' "$C_YLW" "$1" "$C_RST" ;;
+    esac
+}
+# One settings row: key, name, value, description, [width=22], [pre-colored value].
+_menu_row() {
+    local key="$1" name="$2" val="$3" desc="$4" w="${5:-22}" col="${6:-}"
+    local plain="[$val]" pad=$((w - ${#plain})); [ "$pad" -lt 1 ] && pad=1
+    [ -n "$col" ] || col=$(_cval "$val")
+    printf '%-3s %-25s %b%*s %b%s%b\n' "$key" "$name" "$col" "$pad" "" "$C_WHT" "$desc" "$C_RST"
+}
 
 # Lists / Config Directory
 CONFIG_DIR="$BASE_DIR/config"
@@ -723,7 +803,7 @@ ${c_bold}${c_cyan}Standalone UIs & Agents:${c_reset}
   ${c_green}-O,  --run-odys${c_reset}           Launch Odysseus standalone
 
 ${c_bold}${c_cyan}Model & Prompt Management:${c_reset}
-  ${c_green}-s,  --settings${c_reset}           Settings hub: Sampling / MTP-DSpark / Context-KV / Memory-RAM
+  ${c_green}-s,  --settings${c_reset}           Settings hub: Sampling / MTP-DSpark / Context-KV / Memory-RAM / Perf
   ${c_green}-sm, --scan-models${c_reset}        Scan for models in the current directory
   ${c_green}-d,  --delete${c_reset}             Delete a model, showing disk usage per model + total
   ${c_green}-m,  --modellistedit${c_reset}      Manually edit the model list file
@@ -1053,22 +1133,24 @@ configure_ram_settings() {
     while true; do
         local repack_state="repack"
         [ "$RAM_NO_REPACK" = "1" ] && repack_state="no-repack"
-        local choice=$(
-            printf '%-3s %-20s %-12s %s\n' \
-                "1)" "Repack weights" "[$repack_state]" "on = AVX512 only, costs a full RAM copy; off = mmap'd, no copy" \
-                "2)" "Prompt cache MiB" "[$RAM_CACHE_MIB]" "llama-server host prompt cache (0=off, -1=unlimited)" \
-                "3)" "Context checkpoints" "[$RAM_CTXCP]" "per-slot KV checkpoint copies (0=off)" \
-                "4)" "Idle unload sec" "[$RAM_IDLE_SEC]" "server unloads the model when idle (1+ = seconds, -1 = never)" \
-                "5)" "Projector in RAM" "[$([ "$RAM_MMPROJ_CPU" = 1 ] && echo yes || echo no)]" "mmproj/vision weights on CPU, frees VRAM for cache/KV" \
-                "6)" "GPU MoE optimisation" "[$([ "$GPU_MOE_OPT" = 1 ] && echo on || echo off)]" "experts on CPU, cache in VRAM (-cmoe, share 0)" \
-                "7)" "MoE target" "[$GPU_MOE_TARGET]" "cache -> --moe-cache-mib N, ctx auto; ctx -> -c N, cache auto" \
-                "8)" "MoE cache MiB" "[$GPU_MOE_CACHE_MIB]" "--moe-cache-mib (target=cache)" \
-                "9)" "MoE ctx tokens" "[$GPU_MOE_CTX]" "-c for target=ctx (0 = use 3) Context Size)" \
-                "10)" "Fit target MiB" "[$GPU_FIT_MIB]" "-fitt, VRAM left free (0=off)" \
-                "R)" "Reset to defaults" "" "" \
-                "B)" "Back" "" "" |
-            fzf --prompt="Memory / RAM > " | awk '{print $1}' | tr -d ')'
+        local repack_col; [ "$RAM_NO_REPACK" = "1" ] && repack_col=$(_cval no) || repack_col=$(_cval on)
+        local proj_label; [ "$RAM_MMPROJ_CPU" = 1 ] && proj_label="yes" || proj_label="no"
+        local moe_label; [ "$GPU_MOE_OPT" = 1 ] && moe_label="on" || moe_label="off"
+        local options=$(
+            _menu_row "1)" "Repack weights" "$repack_state" "on = AVX512 only, costs a full RAM copy; off = mmap'd, no copy" 22 "$repack_col"
+            _menu_row "2)" "Prompt cache MiB" "$RAM_CACHE_MIB" "llama-server host prompt cache (0=off, -1=unlimited)"
+            _menu_row "3)" "Context checkpoints" "$RAM_CTXCP" "per-slot KV checkpoint copies (0=off)"
+            _menu_row "4)" "Idle unload sec" "$RAM_IDLE_SEC" "server unloads the model when idle (1+ = seconds, -1 = never)"
+            _menu_row "5)" "Projector in RAM" "$proj_label" "mmproj/vision weights on CPU, frees VRAM for cache/KV"
+            _menu_row "6)" "GPU MoE optimisation" "$moe_label" "MoE: -cmoe + cache, dense: --fit splits layers"
+            _menu_row "7)" "MoE target" "$GPU_MOE_TARGET" "cache -> --moe-cache-mib N, ctx auto; ctx -> -c N, cache auto"
+            _menu_row "8)" "MoE cache MiB" "$GPU_MOE_CACHE_MIB" "--moe-cache-mib (target=cache)"
+            _menu_row "9)" "MoE ctx tokens" "$GPU_MOE_CTX" "-c for target=ctx (0 = use 3) Context Size)"
+            _menu_row "10)" "Fit target MiB" "$GPU_FIT_MIB" "-fitt, VRAM left free (0=off)"
+            _menu_row "R)" "Reset to defaults" "" ""
+            _menu_row "B)" "Back" "" ""
         )
+        local choice=$(echo -e "$options" | fzf --ansi --prompt="Memory / RAM > " | awk '{print $1}' | tr -d ')')
         [ -z "$choice" ] && return
         case "$choice" in
             1) [ "$RAM_NO_REPACK" = "1" ] && RAM_NO_REPACK=0 || RAM_NO_REPACK=1 ;;
@@ -1167,30 +1249,30 @@ configure_sampling_settings() {
     while true; do
         local preset_now=$(current_sampler_preset)
         local options=$(
-            printf "%-3s %-25s %-22s %b%s%b\n" "P)" "Preset" "[$preset_now]" "$w_desc" "- greedy / normal / xtc / mirostat / star / trim" "$w_res"
+            _menu_row "P)" "Preset" "$preset_now" "- greedy / normal / xtc / mirostat / star / trim"
             if [ "$S_MIROSTAT" == "0" ]; then
-            printf "%-3s %-25s %-22s %b%s%b\n" "1)" "Temperature" "[$S_TEMP]" "$w_desc" "- Controls randomness (0 = greedy, higher = creative)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "2)" "Top-P" "[$S_TOP_P]" "$w_desc" "- Nucleus sampling (1.0 = off, lower = stricter)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "3)" "Top-K" "[$S_TOP_K]" "$w_desc" "- Limits to top K most likely tokens (0 = off)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "4)" "Min-P" "[$S_MIN_P]" "$w_desc" "- Drops tokens below fraction of top prob (0.0 = off)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "5)" "Typical" "[$S_TYPICAL]" "$w_desc" "- Locally typical sampling (1.0 = off, lower = strict)" "$w_res"
+            _menu_row "1)" "Temperature" "$S_TEMP" "- Controls randomness (0 = greedy, higher = creative)"
+            _menu_row "2)" "Top-P" "$S_TOP_P" "- Nucleus sampling (1.0 = off, lower = stricter)"
+            _menu_row "3)" "Top-K" "$S_TOP_K" "- Limits to top K most likely tokens (0 = off)"
+            _menu_row "4)" "Min-P" "$S_MIN_P" "- Drops tokens below fraction of top prob (0.0 = off)"
+            _menu_row "5)" "Typical" "$S_TYPICAL" "- Locally typical sampling (1.0 = off, lower = strict)"
             fi
-            printf "%-3s %-25s %-22s %b%s%b\n" "6)" "Mirostat" "[$S_MIROSTAT]" "$w_desc" "- Actively maintains a target entropy (0=off, 1/2=on)" "$w_res"
+            _menu_row "6)" "Mirostat" "$S_MIROSTAT" "- Actively maintains a target entropy (0=off, 1/2=on)"
             if [ "$S_MIROSTAT" != "0" ]; then
-            printf "%-3s %-25s %-22s %b%s%b\n" "7)" "Mirostat LR" "[$S_MIROSTAT_LR]" "$w_desc" "- Learning rate for Mirostat (default 0.1)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "8)" "Mirostat ENT" "[$S_MIROSTAT_ENT]" "$w_desc" "- Target entropy (perplexity) for Mirostat (default 5.0)" "$w_res"
+            _menu_row "7)" "Mirostat LR" "$S_MIROSTAT_LR" "- Learning rate for Mirostat (default 0.1)"
+            _menu_row "8)" "Mirostat ENT" "$S_MIROSTAT_ENT" "- Target entropy (perplexity) for Mirostat (default 5.0)"
             fi
             if [ "$S_MIROSTAT" == "0" ]; then
-            printf "%-3s %-25s %-22s %b%s%b\n" "9)" "Presence Penalty" "[$S_PRESENCE]" "$w_desc" "- Penalizes based on presence (0.0 = off, higher = more)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "10)" "Frequency Penalty" "[$S_FREQUENCY]" "$w_desc" "- Penalizes based on frequency (0.0 = off, higher = more)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "11)" "Repeat Penalty" "[$S_PENALTY_REPEAT]" "$w_desc" "- Penalizes exact sequences (1.0 = off, higher = more)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "12)" "Penalty Last N" "[$S_PENALTY_LAST_N]" "$w_desc" "- Number of prev tokens to consider (-1 = ctx, 0 = off)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "18)" "XTC Probability" "[$S_XTC_PROB]" "$w_desc" "- Exclude Top Choices prob (0.0 = off, default; 0.2 = recommended)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "19)" "XTC Threshold" "[$S_XTC_THRESH]" "$w_desc" "- Threshold for XTC triggering (only used when XTC on)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "21)" "Dyn Temp Range" "[$S_DYNATEMP_RANGE]" "$w_desc" "- Adaptive temp: base +/- this, scaled by entropy (0 = off)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "22)" "Dyn Temp Exp" "[$S_DYNATEMP_EXP]" "$w_desc" "- Entropy curve: 1.0 linear, >1 only very uncertain steps heat up" "$w_res"
+            _menu_row "9)" "Presence Penalty" "$S_PRESENCE" "- Penalizes based on presence (0.0 = off, higher = more)"
+            _menu_row "10)" "Frequency Penalty" "$S_FREQUENCY" "- Penalizes based on frequency (0.0 = off, higher = more)"
+            _menu_row "11)" "Repeat Penalty" "$S_PENALTY_REPEAT" "- Penalizes exact sequences (1.0 = off, higher = more)"
+            _menu_row "12)" "Penalty Last N" "$S_PENALTY_LAST_N" "- Number of prev tokens to consider (-1 = ctx, 0 = off)"
+            _menu_row "18)" "XTC Probability" "$S_XTC_PROB" "- Exclude Top Choices prob (0.0 = off, default; 0.2 = recommended)"
+            _menu_row "19)" "XTC Threshold" "$S_XTC_THRESH" "- Threshold for XTC triggering (only used when XTC on)"
+            _menu_row "21)" "Dyn Temp Range" "$S_DYNATEMP_RANGE" "- Adaptive temp: base +/- this, scaled by entropy (0 = off)"
+            _menu_row "22)" "Dyn Temp Exp" "$S_DYNATEMP_EXP" "- Entropy curve: 1.0 linear, >1 only very uncertain steps heat up"
             fi
-            printf "%-3s %-25s %-22s %b%s%b\n" "B)" "Back" "" "" "" ""
+            _menu_row "B)" "Back" "" ""
         )
 
         choice=$(echo -e "$options" | fzf --ansi --prompt="Sampling > " | awk '{print $1}' | tr -d ')')
@@ -1240,25 +1322,26 @@ configure_spec_settings() {
     local w_res="\e[0m"
     local val choice t dm_src selected index selected_path
     while true; do
-        local backend_label="[on]"
-        [ "$S_SPEC_BACKEND_SAMPLING" = "0" ] && backend_label="[off]"
-        local cmoe_label="[no]"
-        [ "$S_SPEC_CMOE" = "1" ] && cmoe_label="[yes]"
+        local backend_label="on"
+        [ "$S_SPEC_BACKEND_SAMPLING" = "0" ] && backend_label="off"
+        local cmoe_label="no"
+        [ "$S_SPEC_CMOE" = "1" ] && cmoe_label="yes"
         local draft_label="${S_DRAFT_MODEL:-none}"
+        local spec_col; [ "$S_SPEC_TYPE" = "none" ] && spec_col=$(_cval none) || spec_col=$(_cval on)
         local options=$(
-            printf "%-3s %-25s %-22s %b%s%b\n" "1)" "Spec Type" "[$S_SPEC_TYPE]" "$w_desc" "- MTP / DSpark / DFlash / Eagle3 / ngram mechanism" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "2)" "Draft Model Path" "[$draft_label]" "$w_desc" "- external MTP/DSpark/Eagle/DFlash GGUF (-md); empty = built-in MTP" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "3)" "Draft n-max" "[$S_SPEC_N_MAX]" "$w_desc" "- draft tokens per step (0=server default; DSpark clamped to block size)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "4)" "Draft n-min" "[$S_SPEC_N_MIN]" "$w_desc" "- minimum drafted tokens to keep (0=default)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "5)" "Draft p-min" "[$S_SPEC_P_MIN]" "$w_desc" "- MTP early-stop / DSpark confidence cutoff (0=off)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "6)" "Draft p-split" "[$S_SPEC_P_SPLIT]" "$w_desc" "- draft split probability (default 0.10)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "7)" "Draft Sampling" "[$S_SPEC_SAMPLING]" "$w_desc" "- greedy (default) or probabilistic (DSpark/MTP/simple)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "8)" "Draft Backend Sampling" "$backend_label" "$w_desc" "- offload draft sampler to the backend" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "9)" "Draft u-batch" "[$S_SPEC_N_UBATCH]" "$w_desc" "- draft physical batch cap (0 = same as main ubatch)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "10)" "Draft Threads" "[$S_SPEC_THREADS]" "$w_desc" "- draft threads (0 = same as main)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "11)" "Draft MoE on CPU" "$cmoe_label" "$w_desc" "- keep draft MoE experts in host RAM (-cmoed)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "R)" "Reset spec defaults" "" "" "" ""
-            printf "%-3s %-25s %-22s %b%s%b\n" "B)" "Back" "" "" "" ""
+            _menu_row "1)" "Spec Type" "$S_SPEC_TYPE" "- MTP / DSpark / DFlash / Eagle3 / ngram mechanism" 22 "$spec_col"
+            _menu_row "2)" "Draft Model Path" "$draft_label" "- external MTP/DSpark/Eagle/DFlash GGUF (-md); empty = built-in MTP"
+            _menu_row "3)" "Draft n-max" "$S_SPEC_N_MAX" "- draft tokens per step (0=server default; DSpark clamped to block size)"
+            _menu_row "4)" "Draft n-min" "$S_SPEC_N_MIN" "- minimum drafted tokens to keep (0=default)"
+            _menu_row "5)" "Draft p-min" "$S_SPEC_P_MIN" "- MTP early-stop / DSpark confidence cutoff (0=off)"
+            _menu_row "6)" "Draft p-split" "$S_SPEC_P_SPLIT" "- draft split probability (default 0.10)"
+            _menu_row "7)" "Draft Sampling" "$S_SPEC_SAMPLING" "- greedy (default) or probabilistic (DSpark/MTP/simple)"
+            _menu_row "8)" "Draft Backend Sampling" "$backend_label" "- offload draft sampler to the backend"
+            _menu_row "9)" "Draft u-batch" "$S_SPEC_N_UBATCH" "- draft physical batch cap (0 = same as main ubatch)"
+            _menu_row "10)" "Draft Threads" "$S_SPEC_THREADS" "- draft threads (0 = same as main)"
+            _menu_row "11)" "Draft MoE on CPU" "$cmoe_label" "- keep draft MoE experts in host RAM (-cmoed)"
+            _menu_row "R)" "Reset spec defaults" "" ""
+            _menu_row "B)" "Back" "" ""
         )
 
         choice=$(echo -e "$options" | fzf --ansi --prompt="MTP / DSpark / Speculative > " | awk '{print $1}' | tr -d ')')
@@ -1326,14 +1409,14 @@ configure_context_settings() {
     local val choice
     while true; do
         local options=$(
-            printf "%-3s %-25s %-22s %b%s%b\n" "1)" "Context Size" "[$S_CTX_SIZE]" "$w_desc" "- tokens (0 = model default; model line -c overrides)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "2)" "Flash Attention" "[$S_FLASH_ATTN]" "$w_desc" "- -fa on/off/auto (quantized KV usually needs on)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "3)" "Main KV K type" "[$S_CTK]" "$w_desc" "- -ctk context quantization for K (default q8_0)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "4)" "Main KV V type" "[$S_CTV]" "$w_desc" "- -ctv context quantization for V (default q8_0)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "5)" "Draft KV K type" "[$S_SPEC_CTK]" "$w_desc" "- MTP/DSpark draft context -ctkd (default q8_0)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "6)" "Draft KV V type" "[$S_SPEC_CTV]" "$w_desc" "- MTP/DSpark draft context -ctvd (default q8_0)" "$w_res"
-            printf "%-3s %-25s %-22s %b%s%b\n" "R)" "Reset context defaults" "" "" "" ""
-            printf "%-3s %-25s %-22s %b%s%b\n" "B)" "Back" "" "" "" ""
+            _menu_row "1)" "Context Size" "$S_CTX_SIZE" "- tokens (0 = model default; model line -c overrides)"
+            _menu_row "2)" "Flash Attention" "$S_FLASH_ATTN" "- -fa on/off/auto (quantized KV usually needs on)"
+            _menu_row "3)" "Main KV K type" "$S_CTK" "- -ctk context quantization for K (default q8_0)"
+            _menu_row "4)" "Main KV V type" "$S_CTV" "- -ctv context quantization for V (default q8_0)"
+            _menu_row "5)" "Draft KV K type" "$S_SPEC_CTK" "- MTP/DSpark draft context -ctkd (default q8_0)"
+            _menu_row "6)" "Draft KV V type" "$S_SPEC_CTV" "- MTP/DSpark draft context -ctvd (default q8_0)"
+            _menu_row "R)" "Reset context defaults" "" ""
+            _menu_row "B)" "Back" "" ""
         )
 
         choice=$(echo -e "$options" | fzf --ansi --prompt="Context & KV Cache > " | awk '{print $1}' | tr -d ')')
@@ -1358,6 +1441,42 @@ configure_context_settings() {
     done
 }
 
+configure_perf_settings() {
+    local w_desc="\e[97m"
+    local w_res="\e[0m"
+    local val choice
+    while true; do
+        local options=$(
+            _menu_row "1)" "Ubatch size" "$S_UB" "-ub physical batch (0 = backend default: ik 512, mainline 1024)"
+            _menu_row "2)" "Batch size" "$S_BATCH" "-b logical batch (0 = llama.cpp default)"
+            _menu_row "3)" "Threads" "$S_THREADS" "-t/-tb gen threads (0 = auto: one per physical core)"
+            _menu_row "4)" "Parallel slots" "$S_PARALLEL" "--parallel server slots (0 = 1)"
+            _menu_row "R)" "Reset perf defaults" "" ""
+            _menu_row "B)" "Back" "" ""
+        )
+
+        choice=$(echo -e "$options" | fzf --ansi --prompt="Perf / Batching > " | awk '{print $1}' | tr -d ')')
+        [ -z "$choice" ] && return
+
+        case "$choice" in
+            1) read -rp "Ubatch size -ub (current: $S_UB, 0 = backend default): " val
+               [[ "$val" =~ ^[0-9]+$ ]] && S_UB="$val" ;;
+            2) read -rp "Batch size -b (current: $S_BATCH, 0 = default): " val
+               [[ "$val" =~ ^[0-9]+$ ]] && S_BATCH="$val" ;;
+            3) read -rp "Threads -t/-tb (current: $S_THREADS, 0 = auto): " val
+               [[ "$val" =~ ^[0-9]+$ ]] && S_THREADS="$val" ;;
+            4) read -rp "Parallel slots --parallel (current: $S_PARALLEL, 0 = 1): " val
+               [[ "$val" =~ ^[0-9]+$ ]] && S_PARALLEL="$val" ;;
+            R|r)
+                S_UB="0"; S_BATCH="0"; S_THREADS="0"; S_PARALLEL="0"
+                PIN_CPUS=$(printf '%s' "$PHYS_PIN" | tr ',' '\n' | head -n "$GEN_THREADS" | paste -sd, -)
+                export BLIS_NUM_THREADS=$GEN_THREADS OMP_NUM_THREADS=$GEN_THREADS
+                ;;
+            B|b) return ;;
+        esac
+    done
+}
+
 configure_settings() {
     while true; do
         local w_desc="\e[97m"
@@ -1375,13 +1494,15 @@ configure_settings() {
             if [ "$GPU_MOE_TARGET" = "ctx" ]; then moe_now="on/ctx${GPU_MOE_CTX}t"; else moe_now="on/${GPU_MOE_CACHE_MIB}M"; fi
         fi
         local ram_now="$repack_state,cache:${RAM_CACHE_MIB}M,ckpt:${RAM_CTXCP},idle:${RAM_IDLE_SEC}s,mmproj:$([ "$RAM_MMPROJ_CPU" = 1 ] && echo ram || echo gpu),moe:${moe_now},fitt:${GPU_FIT_MIB}"
+        local perf_now="ub:${S_UB},b:${S_BATCH},t:${S_THREADS},par:${S_PARALLEL}"
         local options=$(
-            printf "%-3s %-25s %-30s %b%s%b\n" "1)" "Sampling" "[$preset_now]" "$w_desc" "- temp, top-p/k, min-p, typical, XTC, mirostat, dyn temp, penalties" "$w_res"
-            printf "%-3s %-25s %-30s %b%s%b\n" "2)" "MTP / DSpark / Speculative" "[$spec_now]" "$w_desc" "- spec type, draft model, n-max/min/p-min, sampling, ubatch, threads" "$w_res"
-            printf "%-3s %-25s %-30s %b%s%b\n" "3)" "Context & KV Cache" "[$ctx_now]" "$w_desc" "- context size, flash attn, main + MTP/DSpark KV quantization" "$w_res"
-            printf "%-3s %-25s %-30s %b%s%b\n" "4)" "Memory / RAM" "[$ram_now]" "$w_desc" "- repack, prompt cache, checkpoints, idle unload, projector, GPU MoE, fit" "$w_res"
-            printf "%-3s %-25s %-30s %b%s%b\n" "S)" "Save & Exit" "" "" "" ""
-            printf "%-3s %-25s %-30s %b%s%b\n" "R)" "Save & Run Model" "" "" "" ""
+            _menu_row "1)" "Sampling" "$preset_now" "- temp, top-p/k, min-p, typical, XTC, mirostat, dyn temp, penalties" 30
+            _menu_row "2)" "MTP / DSpark / Speculative" "$spec_now" "- spec type, draft model, n-max/min/p-min, sampling, ubatch, threads" 30
+            _menu_row "3)" "Context & KV Cache" "$ctx_now" "- context size, flash attn, main + MTP/DSpark KV quantization" 30
+            _menu_row "4)" "Memory / RAM" "$ram_now" "- repack, prompt cache, checkpoints, idle unload, projector, GPU MoE, fit" 30
+            _menu_row "5)" "Perf / Batching" "$perf_now" "- ubatch (-ub), batch (-b), threads (-t/-tb), parallel slots" 30
+            _menu_row "S)" "Save & Exit" "" "" 30
+            _menu_row "R)" "Save & Run Model" "" "" 30
         )
 
         local choice=$(echo -e "$options" | fzf --ansi --prompt="Settings > " | awk '{print $1}' | tr -d ')')
@@ -1392,6 +1513,7 @@ configure_settings() {
             2) configure_spec_settings ;;
             3) configure_context_settings ;;
             4) configure_ram_settings ;;
+            5) configure_perf_settings ;;
             S|s)
                 save_settings
                 echo "Settings saved to $SETTINGS_FILE"
@@ -2702,13 +2824,17 @@ run_model() {
     # full 1120 image tokens need ub ~2300+; use 4096/4096 unless user overrode
     _lname=$(basename "$selected_path" | tr 'A-Z' 'a-z')
     case "$_lname" in *embed*)
-        case " $selected_custom ${EXTRA_ARGS[*]} " in *" -ub "*|*" --ubatch"*) ;;
-            *) final_args=$(echo "$final_args" | sed -E 's/(^| )-ub [0-9]+/\1-ub 4096/') ;;
-        esac
-        case " $selected_custom ${EXTRA_ARGS[*]} " in *" -b "*|*" --batch"*) ;;
-            *) final_args=$(echo "$final_args" | sed -E 's/(^| )-b [0-9]+/\1-b 4096/')
-               case " $final_args " in *" -b "*) ;; *) final_args="-b 4096 $final_args" ;; esac ;;
-        esac
+        if [ "$S_UB" = "0" ]; then
+            case " $selected_custom ${EXTRA_ARGS[*]} " in *" -ub "*|*" --ubatch"*) ;;
+                *) final_args=$(echo "$final_args" | sed -E 's/(^| )-ub [0-9]+/\1-ub 4096/') ;;
+            esac
+        fi
+        if [ "$S_BATCH" = "0" ]; then
+            case " $selected_custom ${EXTRA_ARGS[*]} " in *" -b "*|*" --batch"*) ;;
+                *) final_args=$(echo "$final_args" | sed -E 's/(^| )-b [0-9]+/\1-b 4096/')
+                   case " $final_args " in *" -b "*) ;; *) final_args="-b 4096 $final_args" ;; esac ;;
+            esac
+        fi
         case " $final_args " in *" --embedding"*) ;; *) final_args="$final_args --embeddings" ;; esac
         ;;
     esac
@@ -2873,8 +2999,7 @@ tune_moe_cache() {
     IFS='|' read -r selected_alias selected_path selected_custom <<< "$(sed "${index}q;d" "$MODEL_LIST_FILE")"
     [ -f "$selected_path" ] || { echo "[LLM] Error: model file is missing: $selected_path" >&2; return 1; }
 
-    # Cheap MoE sniff on the GGUF header: experts live in ffn_*_(ch)exps tensors.
-    if ! head -c 33554432 -- "$selected_path" 2>/dev/null | LC_ALL=C grep -aq -E 'ffn_(up|down|gate|gate_up)_(ch)?exps'; then
+    if [ "$(model_kind "$selected_path")" != "moe" ]; then
         echo "[LLM] Warning: no ffn_*_exps tensors in the header of $(basename "$selected_path");"
         echo "[LLM] this looks like a dense model, and the MoE cache only applies to MoE experts."
         local cont

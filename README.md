@@ -85,7 +85,7 @@ changes the argument names, and `LLM_TUNE_JOBS=1` (or a non-fork platform) disab
 
 ### Settings (`llm -s`)
 
-The settings menu is split into four submenus instead of one flat list:
+The settings menu is split into five submenus instead of one flat list:
 
 - **1) Sampling** — presets, temperature, top-p/k, min-p, typical, XTC, mirostat, dynamic
 temperature, presence/frequency/repeat penalties.
@@ -99,6 +99,12 @@ touch, including the DSpark confidence cutoff (`p-min`).
 (`-ctkd`/`-ctvd`, default `q8_0`).
 - **4) Memory / RAM** — existing repack, prompt cache, context checkpoints, idle unload,
 projector-in-RAM, plus the GPU MoE knobs below.
+- **5) Perf / Batching** — `ubatch size` (`S_UB` → `-ub`, physical batch; 0 = backend
+default: ik 512, mainline 1024), `batch size` (`S_BATCH` → `-b`, logical batch; 0 =
+llama.cpp default), `threads` (`S_THREADS` → `-t`/`-tb`, 0 = auto one per physical core;
+also re-pins taskset and re-exports OMP/BLIS thread vars), and `parallel slots`
+(`S_PARALLEL` → `--parallel`, 0 = 1). Explicit `S_UB`/`S_BATCH` also win over the
+embed-model auto-bump to 4096.
 
 **GPU MoE optimisation (6–10 in Memory / RAM), mainline `-cmoe` mode.**
 
@@ -210,12 +216,13 @@ llm -fh 192.168.1.50 # Connect Freehand to remote llama-server
 llm -pi             # Launch Pi coding agent
 llm -he             # Launch Hermes agent
 llm -u              # Upgrade llama.cpp, engines, and installed frontends
-llm -s              # Settings hub: Sampling / MTP-DSpark / Context-KV / Memory-RAM
+llm -s              # Settings hub: Sampling / MTP-DSpark / Context-KV / Memory-RAM / Perf
 #                      Sampling: temp, top-p/k, min-p, typical, XTC, mirostat, dyn temp, penalties,
 #                                P) presets: greedy | normal | xtc | mirostat | star | trim
 #                      MTP / DSpark: spec type, draft path, n-max/min/p-min/p-split, draft sampling,
 #                                    backend sampling, draft ubatch/threads, draft MoE-on-CPU
 #                      Context & KV: context size, flash attention, main KV K/V + draft KV K/V quant
 #                      Memory / RAM: repack, prompt cache, checkpoints, idle unload, projector, GPU MoE, fit
+#                      Perf / Batching: ubatch (-ub), batch (-b), threads (-t/-tb), parallel slots
 llm -b              # Switch active llama.cpp backend
 ```
