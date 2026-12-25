@@ -83,6 +83,63 @@ recommendation, ~1 GB peak across workers). No patch, no copy of the tuner: the 
 keyed on `inspect.signature(replay)` and passes every call straight through if upstream
 changes the argument names, and `LLM_TUNE_JOBS=1` (or a non-fork platform) disables it.
 
+### Deferred preload (`llm -s` → Memory / RAM → `11`)
+
+`RAM_DEFER_PRELOAD=1` loads the model pages on demand through an `LD_PRELOAD` shim
+(`shims/lazyload.cpp` in this repo), so the server listens right after the weights are
+mapped and the first prompt pays for the reads instead of the startup:
+
+| Qwen4-35B-A3B-Unbound, `--device none`, cold page cache | start to `/health` ok | disk read at start |
+|---|---|---|
+| stock | 88-96 s | 16.4 GiB |
+| `RAM_DEFER_PRELOAD=1` | 9-11 s | 590 MiB |
+
+The wrapper already runs `--load-mode mmap --lazy-mode on`; without the shim the mmap
+loader still prefetches: `MAP_POPULATE` plus `madvise(WILLNEED)` over the whole file
+(~175 MiB/s on the USB drive, 90 s for 15.5 GiB). On top of that the server decodes 2
+tokens at startup (`common_context_can_seq_rm()`, to test partial sequence removal),
+which faults in the MoE experts of those tokens (7.8 GiB here, +46 s). Qwen4-Unbound's
+38 GiB PLE shard is not read either way, `--lazy-mode on` already keeps it on disk.
+
+The shim does both, no llama.cpp source change (survives `llm -u`):
+
+- `mmap()` drops `MAP_POPULATE`, `madvise()`/`posix_madvise()` ignore `WILLNEED`
+- `common_context_can_seq_rm()` returns `FULL` without the decode when
+  `llama_n_rs_seq() == 0` and the model is recurrent or hybrid (`llama_model_is_recurrent()`
+  / `llama_model_is_hybrid()`). Only possible answer for those models; dense attention
+  models still run the real probe. The interposer rides on the mangled name
+  `_Z25common_context_can_seq_rmP13llama_context`, if upstream changes the signature it is
+  simply not called and the old wait comes back.
+
+Source and build: `$BASE_DIR/shims/lazyload.cpp` is fetched once from `SHIM_URL`
+(raw.githubusercontent.com/MYKY-open/llm/main/shims/lazyload.cpp, override with
+`LLM_SHIM_URL`), built with `$LLM_CXX` into `$BASE_DIR/shims/lazyload.so` (rebuilds when
+`SHIM_VERSION` in the script changes or the source is newer), and put into `LD_PRELOAD`
+for the llama binaries only: `run_pinned` (server + CLI) and the `--tune`/`--mtp`
+tuners. The shim touches the model file only; a download or build failure logs a warning
+and the launch runs without it. `ikllamacpp` builds have no
+`common_context_can_seq_rm` symbol, so there only the prefetch part applies.
+
+Not a win when the load mode is not mmap: `--load-mode none`/`mlock`/`dio` copy the file
+into RAM regardless, and a model that fits in the page cache is read at full speed
+anyway (the prefetch is not the bottleneck then, only the 2-token probe is skipped).
+
+Page-fault reads follow the block device readahead: on the USB drive here
+`/sys/block/sdc/queue/read_ahead_kb` was 2048, so every faulted page pulled 2 MiB and one
+token (8 experts x 40 layers = 0.3 GiB + 1.9 GiB dense) read 5.9 GiB. 256 KiB is the
+sweet spot on this box (32 KiB drops throughput to ~55 MiB/s, 2048 reads 2x the bytes):
+
+| read_ahead_kb | 1-token prompt | 28-token chat prompt |
+|---|---|---|
+| 2048 | 38.0 s / 5.9 GiB | 94.5 s / 13.6 GiB |
+| 256 | 23.6 s / 3.1 GiB | 75.5 s / 9.6 GiB |
+| 32 | 44.9 s / 2.4 GiB | 99.6 s / 6.1 GiB |
+
+`echo 256 | sudo tee /sys/block/sdc/queue/read_ahead_kb` (and the `dm-1` luks node; not
+persistent, needs a udev rule). The first prompt still reads every expert its tokens
+route to, and a few hundred tokens route to all 256 per layer: the shim moves the read
+from startup to the first prompt, it does not remove it.
+
 ### Settings (`llm -s`)
 
 The settings menu is split into five submenus instead of one flat list:
@@ -98,7 +155,7 @@ touch, including the DSpark confidence cutoff (`p-min`).
 (`-ctk`/`-ctv`, default `q8_0`) and draft/MTP/DSpark context quantization
 (`-ctkd`/`-ctvd`, default `q8_0`).
 - **4) Memory / RAM** — existing repack, prompt cache, context checkpoints, idle unload,
-projector-in-RAM, plus the GPU MoE knobs below.
+projector-in-RAM, deferred preload (`RAM_DEFER_PRELOAD`, see above), plus the GPU MoE knobs below.
 - **5) Perf / Batching** — `ubatch size` (`S_UB` → `-ub`, physical batch; 0 = backend
 default: ik 512, mainline 1024), `batch size` (`S_BATCH` → `-b`, logical batch; 0 =
 llama.cpp default), `threads` (`S_THREADS` → `-t`/`-tb`, 0 = auto one per physical core;
