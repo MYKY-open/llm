@@ -83,6 +83,34 @@ recommendation, ~1 GB peak across workers). No patch, no copy of the tuner: the 
 keyed on `inspect.signature(replay)` and passes every call straight through if upstream
 changes the argument names, and `LLM_TUNE_JOBS=1` (or a non-fork platform) disables it.
 
+### Metadata overrides (`kv-override.sh`)
+
+`--override-kv` replaces GGUF metadata keys at load time, no retrain and no re-convert.
+`kv-override.sh` lists the scalar keys of a model (a path or an `llm_models.txt` alias)
+and builds the final string:
+
+```bash
+./kv-override.sh Inkling-2-Mini-Unbound                       # fzf multi-pick, asks values
+./kv-override.sh <model.gguf> --list                          # key type value
+./kv-override.sh <model.gguf> inkling2_loop.loop.count=2 \
+  inkling2_loop.expert_used_count=4                            # direct, no UI
+# -> --override-kv inkling2_loop.loop.count=int:2,inkling2_loop.expert_used_count=int:4
+```
+
+Paste the line into the model line (field 3 of `llm_models.txt`) or pass it to
+`llama-server`/`llama-cli`. Examples that work on this box: Qwen4-35B-A3B routes 8 of
+256 experts per token (`expert_used_count`, k=16: measured -10% output tokens and -16%
+tok/s on CPU/disk-bound experts, the post's -47% was SWE-bench agents; the accuracy
+rescale "Eq. 4 alpha" is not in llama.cpp), Inkling reuses its layers
+`inkling2_loop.loop.count=3` times (`loop.start`/`loop.end` mark the reused block),
+`attention.qk_clip`, `log_scale_alpha`, `expert_weights_scale` etc. are plain floats.
+
+Limits: scalar types only (`int`, `float`, `bool`, `str`; array keys are skipped since
+`--override-kv` cannot set them; a scalar broadcast to a per-layer array works when the
+loader uses `get_key_or_arr`, e.g. `expert_used_count`), no commas in string values, and
+llama.cpp keeps the **first** value it sees for a key - so if the model line already has
+a `--override-kv` for the same key, remove one of them.
+
 ### Deferred preload (`llm -s` → Memory / RAM → `11`)
 
 `RAM_DEFER_PRELOAD=1` loads the model pages on demand through an `LD_PRELOAD` shim
