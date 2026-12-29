@@ -207,6 +207,11 @@ embed-model auto-bump to 4096.
     which lets llama.cpp pick the cache that fills what is left (mainline 2026-12-17+;
     on an older binary it falls back to `--moe-cache-mib`). Use this when you need a
     given context, e.g. 16000 tokens: the cache still gets the rest of the VRAM.
+
+Both `GPU_MOE_OPT` levers are keyed on `model_kind()` (the GGUF header is scanned for
+`ffn_*_exps`): a dense model gets no `-cmoe`, no `--moe-cache-*` and no MoE `-c`, so
+the ctx target cannot force its KV budget onto a dense model. For dense models the
+`3) Context Size` setting still applies, and `-fitt` stays as before.
 - `10) Fit target MiB` (`GPU_FIT_MIB`, default 200) → `-fitt N`, a global default that
   leaves N MiB of device memory free (0 = off; a per-model `-fitt` in field 3 still wins).
 

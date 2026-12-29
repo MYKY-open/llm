@@ -120,7 +120,8 @@ build_llm_defaults() {
     LLM_DEFAULTS+="--presence-penalty $S_PRESENCE --frequency-penalty $S_FREQUENCY --repeat-penalty $S_PENALTY_REPEAT --repeat-last-n $S_PENALTY_LAST_N "
     LLM_DEFAULTS+="$(build_spec_args)"
     LLM_DEFAULTS+="$(build_draft_args)"
-    # target=ctx with its own -c in the MoE block: that one is emitted there, not twice
+    # target=ctx with its own -c in the MoE block: that one is emitted there, not twice.
+    # Dense models get no MoE block, so build_ram_args() restores the plain -c for them.
     if [ "$S_CTX_SIZE" != "0" ] && [ -n "$S_CTX_SIZE" ] \
        && ! { [ "$GPU_MOE_OPT" = "1" ] && [ "$GPU_MOE_TARGET" = "ctx" ] && [ "${GPU_MOE_CTX:-0}" -gt 0 ]; }; then
         LLM_DEFAULTS+="-c $S_CTX_SIZE "
@@ -581,11 +582,15 @@ build_ram_args() {
     # GPU knobs, before field 3 so a per-model flag wins (llama.cpp parsing last-wins)
     local _moe_cache="${GPU_MOE_CACHE_MIB:-0}"
     [[ "$_moe_cache" =~ ^[0-9]+$ ]] || _moe_cache=0
-    # MoE flags only for MoE models: -cmoe on a dense one fails to load. Dense gets
-    # the fit left alone, so --fit splits the layers GPU/CPU by the -fitt margin.
-    local _kind=""
+    # MoE flags only for MoE models: -cmoe on a dense one fails to load, and the ctx
+    # target's -c is part of the same MoE trade (KV for cache), so it must not leak
+    # either (a dense 3B forced to -c 128000 has no cache to pay for that KV).
+    # Dense gets the fit left alone, so --fit splits the layers GPU/CPU by the -fitt
+    # margin, plus the context it was configured with - nothing MoE-shaped.
+    local _kind="" _moe=0
     if [ "$GPU_MOE_OPT" = "1" ] && [ -f "${selected_path:-}" ]; then
         _kind=$(model_kind "$selected_path")
+        [ "$_kind" = "moe" ] && _moe=1
     fi
 
     if is_ik_backend; then
@@ -594,9 +599,9 @@ build_ram_args() {
         # -cmoe --moe-cache-mib only; no --moe-cache-cpu-share, no -fitt, no --moe-cache-fit.
         [ "$RAM_CACHE_MIB" != "$RAM_DEF_CACHE_MIB" ] && PROFILE_SERVER_ARGS+="--cache-ram $RAM_CACHE_MIB "
         [ "$RAM_CTXCP" != "$RAM_DEF_CTXCP" ] && PROFILE_SERVER_ARGS+="--ctx-checkpoints $RAM_CTXCP "
-        [ "$GPU_MOE_OPT" = "1" ] && [ "$GPU_MOE_TARGET" = "ctx" ] && [ "${GPU_MOE_CTX:-0}" -gt 0 ] \
-            && PROFILE_ARGS+="-c $GPU_MOE_CTX "
-        if [ "$GPU_MOE_OPT" = "1" ] && [ "$_kind" != "dense" ]; then
+        if [ "$_moe" = "1" ]; then
+            [ "$GPU_MOE_TARGET" = "ctx" ] && [ "${GPU_MOE_CTX:-0}" -gt 0 ] \
+                && PROFILE_ARGS+="-c $GPU_MOE_CTX "
             PROFILE_ARGS+="-cmoe "
             [ "$_moe_cache" -gt 0 ] && PROFILE_ARGS+="--moe-cache-mib $_moe_cache "
         fi
@@ -606,12 +611,12 @@ build_ram_args() {
         # --ctx-checkpoints is the long form of -ctxcp; both builds accept it.
         [ "$RAM_CTXCP" != "$RAM_DEF_CTXCP" ] && PROFILE_SERVER_ARGS+="--ctx-checkpoints $RAM_CTXCP "
         PROFILE_SERVER_ARGS+="--sleep-idle-seconds $RAM_IDLE_SEC "
-        # ctx target: -c is the lever for dense and MoE alike
-        [ "$GPU_MOE_OPT" = "1" ] && [ "$GPU_MOE_TARGET" = "ctx" ] && [ "${GPU_MOE_CTX:-0}" -gt 0 ] \
-            && PROFILE_ARGS+="-c $GPU_MOE_CTX "
-        if [ "$GPU_MOE_OPT" = "1" ] && [ "$_kind" != "dense" ]; then
+        # ctx target: -c is the lever for the MoE cache trade, MoE models only (dense
+        # keeps its own context - see the restore at the end of this function)
+        if [ "$_moe" = "1" ]; then
             PROFILE_ARGS+=" -cmoe --moe-cache-cpu-share 0 "
             if [ "$GPU_MOE_TARGET" = "ctx" ]; then
+                [ "${GPU_MOE_CTX:-0}" -gt 0 ] && PROFILE_ARGS+="-c $GPU_MOE_CTX "
                 # ctx is the lever: GPU_MOE_CTX, else the 3) Context Size setting,
                 # else a -c already in the model line; the cache fills what is left
                 local _ctx_t="${GPU_MOE_CTX:-0}"
@@ -629,6 +634,16 @@ build_ram_args() {
         if [[ "${GPU_FIT_MIB:-0}" =~ ^[0-9]+$ ]] && [ "$GPU_FIT_MIB" -gt 0 ]; then
             PROFILE_ARGS+="-fitt $GPU_FIT_MIB "
         fi
+    fi
+
+    # build_llm_defaults() dropped the global -c because the MoE ctx block was set to
+    # emit it; a dense model gets no MoE flags, so put the plain setting back here.
+    # PROFILE_ARGS sits after DEFAULT_MODEL_ARGS, so this beats the defaults and still
+    # loses to a -c in the model line or on the CLI.
+    if [ "$GPU_MOE_OPT" = "1" ] && [ "$GPU_MOE_TARGET" = "ctx" ] && [ "$_moe" != "1" ] \
+       && [ "${GPU_MOE_CTX:-0}" -gt 0 ] \
+       && [ -n "${S_CTX_SIZE:-}" ] && [ "$S_CTX_SIZE" != "0" ]; then
+        PROFILE_ARGS+="-c $S_CTX_SIZE "
     fi
 }
 
